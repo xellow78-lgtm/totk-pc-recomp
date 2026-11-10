@@ -254,6 +254,7 @@ static const char *const known[] = {
     "MODS_WITHOUT_CODE",
     "MOD_LAYOUT",
     "MOTION",
+    "MOTION_BLUR",
     "MOUSE_AIM_SCALE",
     "MOUSE_DIRECT_PATCH",
     "MOUSE_MODE",
@@ -505,6 +506,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"DLAA_EFFECTS_AFTER", "display"},
     {"REFLEX", "display"},
     {"FXAA", "display"},
+    {"MOTION_BLUR", "display"},
     {"DEVICE_PROFILE", "display"},
     {"ASSUME_FOCUS", "display"},
     {"DISCORD_RPC", "discord"},
@@ -706,6 +708,7 @@ static const CfgMeta metas[] = {
     {"DLSS_CHAR_MASK", "65", "0|35|65|100", LIVE},
     {"REFLEX", "off", "off|auto|on|boost", RESTART},
     {"FXAA", "1", "0|1", LIVE},
+    {"MOTION_BLUR", "0", "0..100", LIVE},   // vk_mblur.c
     {"LOD_STEADY", "0", "0|1", RESTART},   // sets steady
     {"ASPECT", "fit", "fit|stretch", LIVE},
     {"MOVIE_ASPECT", "keep", "keep|stretch", LIVE},

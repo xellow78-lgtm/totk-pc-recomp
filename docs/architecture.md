@@ -170,6 +170,10 @@ Every guest thread is a host thread. TotK assumes Horizon's scheduler: three app
   newest FSR 4 is pinned; without one the scene upscaler stays off (no FSR 3 from the libraries). `vk_device.c` enables
   `VK_KHR_cooperative_matrix` and `VK_EXT_shader_float8` with their features when FSR 4 is picked and the device has
   them. Both hold one context per output size, made again when it changes.
+- Motion blur (`vk_mblur.c`, `motion_blur`, off by default). Two compute passes right after DLSS's evaluation, on
+  DLSS's picture and with the motion vectors and depth DLSS got: the longest motion per tile, then a reconstruction
+  filter (McGuire et al. 2012) that averages each pixel along the longest motion near it, weighting samples by depth and
+  by their own motion. It runs only while DLSS does; bloom in the DLAA mode, the tonemap and the HUD come after it.
 - Occlusion queries never block the CPU; a result that is not ready counts as visible.
 - ASTC textures are uploaded as they are where the device reports `textureCompressionASTC_LDR`, and decoded by a compute shader everywhere else (`vk_astc.c`, `TOTK_ASTC`). The CPU decoder (`tex_astc*.c`) is the fallback and the test oracle.
 - Draw state. A draw whose program, bound state and textures repeat reuses the previous draw's shaders and skips rebuilding its descriptor sets; descriptor sets are written through update templates (`vk_exec_draw.c`, `vk_pipeline.c`).
