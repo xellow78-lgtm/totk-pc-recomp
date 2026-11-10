@@ -388,6 +388,7 @@ static const char *const known[] = {
     "SPLIT_US",
     "STICK_DEADZONE",
     "STICK_SENS",
+    "SURFACE_REFLECTIONS",
     "SWKBD_ANSWER",
     "SWKBD_TEST",
     "SYNC_AHEAD",
@@ -437,6 +438,7 @@ static const char *const known[] = {
     "VS_OUTS",
     "WALK_KEY",
     "WALK_SCALE",
+    "WATER_REFLECTIONS",
     "WB_EAGER",
     "WB_EXACT",
     "WB_FAST",
@@ -507,6 +509,8 @@ static const struct { const char *key, *section; } sections[] = {
     {"REFLEX", "display"},
     {"FXAA", "display"},
     {"MOTION_BLUR", "display"},
+    {"WATER_REFLECTIONS", "display"},
+    {"SURFACE_REFLECTIONS", "display"},
     {"DEVICE_PROFILE", "display"},
     {"ASSUME_FOCUS", "display"},
     {"DISCORD_RPC", "discord"},
@@ -708,7 +712,9 @@ static const CfgMeta metas[] = {
     {"DLSS_CHAR_MASK", "65", "0|35|65|100", LIVE},
     {"REFLEX", "off", "off|auto|on|boost", RESTART},
     {"FXAA", "1", "0|1", LIVE},
-    {"MOTION_BLUR", "0", "0..100", LIVE},   // vk_mblur.c
+    {"MOTION_BLUR", "0", "0..200", LIVE},   // vk_mblur.c
+    {"WATER_REFLECTIONS", "off", "off|natural|clear", LIVE},   // vk_ssr.c
+    {"SURFACE_REFLECTIONS", "off", "off|soft|sharp", LIVE},
     {"LOD_STEADY", "0", "0|1", RESTART},   // sets steady
     {"ASPECT", "fit", "fit|stretch", LIVE},
     {"MOVIE_ASPECT", "keep", "keep|stretch", LIVE},

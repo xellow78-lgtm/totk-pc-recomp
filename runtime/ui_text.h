@@ -70,6 +70,9 @@ typedef enum {
     UI_MENU_SHADOW_RANGE, UI_MENU_SHADOW_RANGE_DESC,
     UI_MENU_GRASS_RANGE, UI_MENU_GRASS_RANGE_DESC,
     UI_MENU_CONTACT_SHADOWS, UI_MENU_CONTACT_SHADOWS_DESC,
+    UI_MENU_WATER_REFLECTIONS, UI_MENU_WATER_REFLECTIONS_DESC, UI_MENU_WATER_REFLECTIONS_NATURAL,
+    UI_MENU_WATER_REFLECTIONS_CLEAR, UI_MENU_SURFACE_REFLECTIONS, UI_MENU_SURFACE_REFLECTIONS_DESC,
+    UI_MENU_SURFACE_REFLECTIONS_SOFT, UI_MENU_SURFACE_REFLECTIONS_SHARP, UI_MENU_REFLECTIONS_OFF,
     UI_MENU_PCSS, UI_MENU_PCSS_DESC,
     UI_MENU_DLSS, UI_MENU_DLSS_DESC, UI_MENU_DLSS_DLAA, UI_MENU_DLSS_QUALITY,
     UI_MENU_DLSS_BALANCED, UI_MENU_DLSS_PERFORMANCE, UI_MENU_DLSS_ULTRA, UI_MENU_DLSS_PRESET, UI_MENU_DLSS_PRESET_DESC,
@@ -330,6 +333,9 @@ typedef enum {
     UI_MENU_LAST_ID = UI_MENU_DRAW_DISTANCE_EXTENDED,
     UI_TEXT_COUNT
 } UiTextId;
+// The texts of the reflections and motion blur settings exist (the in-game options screen lists them:
+// game_menu_rows.h game_menu_build).
+#define UI_MENU_HAS_REFLECTIONS 1
 
 // Bytes of the menu's description pane (ui/option_rows.cpp, struct Desc): a description plus the note appended to it
 // ("after restart", "set by environment variable", a disabled row's note). UTF-8 Cyrillic takes two bytes a letter, so

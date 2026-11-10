@@ -399,6 +399,7 @@ VkImageView vk_dlaa_swap_view;
 // DLSS needs NGX and its model, FSR 4 AMD's libraries with FSR 4 for the GPU, FSR 3.1 runs on any GPU the back end
 // runs on: on already says the engine is there (vk_dlaa_frame).
 static int dl_active(void) { return !D.failed && D.on; }
+int vk_dlaa_resolving(void) { return dl_active(); }
 // The scene is followed (its G-buffer, light target, end and camera): for the upscaler, for frame generation, or both.
 static int track(void) { return dl_active() || D.fg; }
 int vk_dlaa_fg_on;               // D.fg for vk_exec_draw.c's per-draw test (vk_dlaa_hud)

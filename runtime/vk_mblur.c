@@ -209,7 +209,7 @@ static int out_for(VkExec *ex, uint32_t w, uint32_t h, int exact) {
 
 static int percent(void) {
     int p = cfg_int("TOTK_MOTION_BLUR");
-    return p < 0 ? 0 : p > 100 ? 100 : p;
+    return p < 0 ? 0 : p > 200 ? 200 : p;   // past 100: longer than the frame's own motion, for a stronger look
 }
 
 int vk_mblur_wanted(void) { return M.ok != 0 && percent() > 0; }
