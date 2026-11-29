@@ -20,7 +20,8 @@ struct Row {
     const char *def;                // the value while key is unset, for a setting without a cfg_meta row
     int (*get)(const Row *r);       // the toggle's state or the choice's index, for a row without key
     void (*set)(const Row *r, int v);
-    int arg;                        // the mod's or the cheat's index
+    int arg;                        // the mod's or the cheat's index, the binding's action
+    int bind;                       // a binding row: its choices' texts come from the bindings (bind_text)
     int n;                            // choices
     const char *vals[MAX_CHOICES];    // "" unsets the key (the automatic choice)
     UiTextId names[MAX_CHOICES];      // catalog names, or 0 with the text in lit
@@ -29,7 +30,7 @@ struct Row {
     char desc_buf[192];
 };
 
-static Row rows[400];
+static Row rows[400];   // with the page row, the separators and the binding rows
 static int n_rows;
 static int g_page, g_page_next;   // the page the list shows, the one the page row picked (game_menu.c extend)
 static int g_cur_page;            // the page rows_init is filling
@@ -126,6 +127,105 @@ static int cheat_get(const Row *r) { return cheats_on(r->arg); }
 static void cheat_set(const Row *r, int on) {
     cheats_set(r->arg, on);
     if (!cfg_save()) rt_log("game menu: could not write totk.ini; the cheat switch holds for this session");
+}
+
+// ---- key binding rows (Controls page): one selection per action. Its first choice shows the action's keys and
+// gamepad button; moving to the second ("Press a key or button") starts a capture on a thread of its own, the way the
+// F1 menu's capture window waits (ui/binds_page.cpp capture_window): the next key or gamepad button pressed within
+// BIND_SECONDS becomes the action's first key or its gamepad button, Esc or the timeout leaves it. Moving back to the
+// first choice shows the new binding. The game's menu sees the press too, so a key the menu uses (Esc, Backspace)
+// also acts there.
+#define BIND_SECONDS 5
+static volatile int g_bind_action = -1;   // the action whose capture runs, -1 none
+static volatile int g_bind_done = -1;     // the action whose capture ended since its row was last read
+
+static void bind_key_label(int k, char *buf, size_t n) {
+    if (k == KEY_NONE) { snprintf(buf, n, "-"); return; }
+    if (k >= KEY_SPACE && k <= KEY_PAGEDOWN) { snprintf(buf, n, "%s", menu_text((UiTextId)(UI_KEY_SPACE + (k - KEY_SPACE)))); return; }
+    const char *name = input_key_name(k);
+    snprintf(buf, n, "%s", name ? name : "?");
+    for (char *q = buf; *q; q++)
+        if (*q >= 'a' && *q <= 'z') *q = (char)(*q - 'a' + 'A');
+}
+
+static int bind_layout(void) {
+    int l = input_pad_layout();
+    return l >= 0 ? l : input_pad_layout_pick(cfg_value("TOTK_PAD_LAYOUT"), 0);
+}
+
+// The action's keys and its gamepad button as the first choice shows them: "W / Up · Stick" style
+static void bind_text(int a, char *buf, size_t n) {
+    InputMap m;
+    input_map_snapshot(&m);
+    uint8_t k[INPUT_BINDING_MAX], pd[INPUT_PAD_BINDING_MAX];
+    int nk = input_map_keys_of(&m, a, k, INPUT_BINDING_MAX);
+    int np = a < B_SL_LEFT ? input_map_pads_of(&m, a, bind_layout(), pd, INPUT_PAD_BINDING_MAX) : 0;
+    char k0[32] = "-", k1[32] = "", p0[32] = "";
+    if (nk > 0) bind_key_label(k[0], k0, sizeof k0);
+    if (nk > 1) bind_key_label(k[1], k1, sizeof k1);
+    if (np > 0 && pd[0] >= PAD_SOUTH && pd[0] < PAD_COUNT)
+        snprintf(p0, sizeof p0, "%s", menu_text((UiTextId)(UI_PAD_SOUTH + (pd[0] - PAD_SOUTH))));
+    snprintf(buf, n, "%s%s%s%s%s", k0, k1[0] ? " / " : "", k1, p0[0] ? " · " : "", p0);
+}
+
+// Writes the bind_ line of every action whose line for m differs from totk.ini's, as binds_page.cpp write_lines does
+static void bind_write(const InputMap *m) {
+    for (int a = 0; a < ACTION_COUNT; a++) {
+        char var[40], line[256];
+        snprintf(var, sizeof var, "TOTK_BIND_%s", input_action_name(a));
+        input_map_line(m, a, line, sizeof line);
+        const char *now = cfg_get(var);
+        if (!strcmp(line, now ? now : "")) continue;
+        if (line[0]) cfg_set(var, line);
+        else {
+            const char *k = var + 5;
+            cfg_reset(&k, 1);
+        }
+        rt_log("game menu: bind_%s = %s", input_action_name(a), line[0] ? line : "(default)");
+    }
+    if (!cfg_save()) rt_log("game menu: could not write totk.ini; the binding holds for this session");
+}
+
+static void bind_thread(void *arg) {
+    int a = (int)(intptr_t)arg, id = 0;
+    input_capture(1, &id);   // what is held now (the arrow or click that started it) is the start
+    uint64_t end = plat_now_ns() + BIND_SECONDS * 1000000000ull;
+    while (plat_now_ns() < end) {
+        int got = input_capture(0, &id);
+        if (got == INPUT_CAPTURE_CANCEL) break;
+        if (got == INPUT_CAPTURE_KEY || (got == INPUT_CAPTURE_PAD && a < B_SL_LEFT)) {
+            InputMap m;
+            input_map_snapshot(&m);
+            if (got == INPUT_CAPTURE_KEY) input_map_set_key(&m, a, 0, id);
+            else input_map_set_pad(&m, a, bind_layout(), id);
+            bind_write(&m);
+            break;
+        }
+        plat_sleep_ns(10000000ull);
+    }
+    g_bind_done = a;
+    g_bind_action = -1;
+}
+
+static int bind_get(const Row *r) { return g_bind_action == r->arg ? 1 : 0; }
+static void bind_set(const Row *r, int v) {
+    if (v != 1 || g_bind_action >= 0) return;
+    g_bind_action = r->arg;
+    if (!plat_thread_spawn(bind_thread, (void *)(intptr_t)r->arg, "menu bind", 0)) g_bind_action = -1;
+}
+
+static void bind_rows(void) {
+    static const int order[] = {B_A, B_B, B_X, B_Y, B_L, B_R, B_ZL, B_ZR, B_STICK_L, B_STICK_R, B_PLUS, B_MINUS,
+                                B_UP, B_DOWN, B_LEFT, B_RIGHT, B_SL_UP, B_SL_DOWN, B_SL_LEFT, B_SL_RIGHT,
+                                B_SR_UP, B_SR_DOWN, B_SR_LEFT, B_SR_RIGHT, B_SHAKE};
+    for (size_t i = 0; i < sizeof order / sizeof *order; i++) {
+        int a = order[i];
+        Row *r = add_own(ROW_CHOICE, NULL, menu_text((UiTextId)(UI_BIND_A + a)),
+                         "Move right, then press the key or gamepad button for this action within 5 seconds. Move "
+                         "left to see it. Esc cancels. Second keys stay in the F1 menu.",
+                         NULL);
+        r->get = bind_get, r->set = bind_set, r->arg = a, r->n = 2, r->bind = 1;
+    }
 }
 
 static void rows_init(void) {
@@ -330,6 +430,8 @@ static void rows_init(void) {
         rows[n_rows - 1].fallback = "TOTK_STICK_DEADZONE";
     NUMS("TOTK_STICK_SENS", UI_MENU_STICK_SENS, UI_MENU_STICK_SENS_DESC, "%.2f", 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2,
          2.5, 3);
+    separator();   // button and key binding
+    bind_rows();
 
     // Advanced (tab_advanced): thread counts, file paths and the buttons left out
     g_cur_page = PAGE_ADVANCED;

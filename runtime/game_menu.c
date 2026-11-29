@@ -32,6 +32,8 @@
 #include "dispatch.h"
 #include "host.h"
 #include "layout.h"
+#include "input.h"
+#include "input_map.h"
 #include "mods.h"
 #include "platform/platform.h"
 #include "ui_text.h"
@@ -75,7 +77,28 @@ static void wr64(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8); 
 // big enough for every page, and rewritten when the options screen is built (the builder's count call), so a page picked
 // in the page row shows the next time the screen opens. The screen's other count calls see the list as it was built.
 #define SITE_BUILDER G(0x218bba4ull)   // the builder's call of the list count (recomp/patches-v143.txt, gamemenu)
-static uint64_t g_items, g_game_items;
+// TOTK_GAME_MENU_LIVE (an experiment, 0 by default): with 1 or 2 every page's rows are in the list and the ones of the
+// other pages hidden through their CheckGameData key (+0x24, HIDE_KEY: no GameData flag, so the screen's check reads
+// false), and a page picked in the page row shows at once: the screen's own pass that binds the shown items to its
+// buttons runs again (1: the one the game calls from outside, main+0x218d3e0; 2: the one that also sets the caption,
+// the guides and the focus, main+0x218c5c0). 0: the page shows the next time the screen is built.
+#define HIDE_KEY 0x50480000u
+#define G_SCREEN_REBIND G(0x218d3e0ull)
+#define G_SCREEN_SETUP G(0x218c5c0ull)
+static int g_live = -1;
+static uint64_t g_screen;   // the options screen, as the builder holds it (x20 at SITE_BUILDER)
+
+static int live_mode(void) {
+    if (g_live < 0) {
+        const char *v = cfg_get("TOTK_GAME_MENU_LIVE");
+        g_live = v && *v ? atoi(v) : 0;
+        if (g_live < 0 || g_live > 2) g_live = 0;
+    }
+    return g_live;
+}
+static int row_hidden(int r) { return live_mode() && rows[r].page >= 0 && rows[r].page != g_page; }
+static uint64_t g_items, g_game_items, g_list;
+static int g_item_row[1024];   // the port's item k - g_game_n: its row
 static uint32_t g_game_n, *g_choices;
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 
@@ -90,7 +113,7 @@ static void put_item(uint8_t *it, int r, uint32_t index) {
     wr32((uint64_t)(uintptr_t)it + 0x14, 0);
     wr64((uint64_t)(uintptr_t)it + 0x18, row->kind == ROW_CHOICE ? (uint64_t)(uintptr_t)g_choices : 0);
     wr32((uint64_t)(uintptr_t)it + 0x20, row->kind == ROW_SEPARATOR ? 0 : KEY_BASE + (uint32_t)r);
-    wr32((uint64_t)(uintptr_t)it + 0x24, 0);
+    wr32((uint64_t)(uintptr_t)it + 0x24, row_hidden(r) ? HIDE_KEY : 0);
 }
 
 static void extend(uint64_t list, int building) {
@@ -132,7 +155,11 @@ static void extend(uint64_t list, int building) {
         memcpy(items, (const void *)(uintptr_t)g_game_items, (size_t)g_game_n * ITEM_SIZE);
         uint32_t k = g_game_n;
         for (int r = 0; r < n_rows; r++)
-            if (rows[r].page < 0 || rows[r].page == g_page) put_item(items + (size_t)k * ITEM_SIZE, r, k), k++;
+            if (live_mode() || rows[r].page < 0 || rows[r].page == g_page) {
+                put_item(items + (size_t)k * ITEM_SIZE, r, k);
+                if (k - g_game_n < sizeof g_item_row / sizeof *g_item_row) g_item_row[k - g_game_n] = r;
+                k++;
+            }
         wr64(list + 8, g_items);
         wr32(list, k);
         static int last_page = -2;
@@ -145,7 +172,22 @@ static void extend(uint64_t list, int building) {
     plat_mutex_unlock(&g_lock);
 }
 
+// Live paging: the port's items take the CheckGameData key of the page now shown, then the screen binds its buttons
+// again (see TOTK_GAME_MENU_LIVE above)
+static void show_page(Cpu *c) {
+    plat_mutex_lock(&g_lock);
+    g_page = g_page_next;
+    uint32_t count = g_items ? rd32(g_list) : 0;
+    for (uint32_t k = g_game_n; k < count && k - g_game_n < sizeof g_item_row / sizeof *g_item_row; k++)
+        wr32(g_items + (uint64_t)k * ITEM_SIZE + 0x24, row_hidden(g_item_row[k - g_game_n]) ? HIDE_KEY : 0);
+    plat_mutex_unlock(&g_lock);
+    if (!g_screen) return;
+    rt_log("game menu: page %d shown at once (live %d)", g_page, live_mode());
+    rt_call(c, live_mode() == 2 ? G_SCREEN_SETUP : G_SCREEN_REBIND, 1, g_screen);
+}
+
 static void host_list(Cpu *c) {
+    if (c->x[30] - 4 == SITE_BUILDER) g_screen = c->x[20], g_list = c->x[0];
     extend(c->x[0], c->x[30] - 4 == SITE_BUILDER);
     c->x[0] = rt_call(c, G_LIST_COUNT, 1, c->x[0]);
 }
@@ -224,6 +266,11 @@ static const char *port_text(const char *label, char *buf, size_t n) {
     if (!strncmp(label, "10", 2) && sscanf(label + 2, "%3d_%2d%c", &a, &b, &tail) == 2) {
         const Row *r = row_of_type(a);
         if (!r || b < 0 || b >= r->n) return NULL;
+        if (r->bind) {
+            if (b == 1) return "Press a key or button...";
+            bind_text(r->arg, buf, n);
+            return buf;
+        }
         return r->names[b] ? menu_text(r->names[b]) : r->lit[b];
     }
     if (len == 4 && label[0] == '0' && sscanf(label, "%4d%c", &a, &tail) == 1) {
@@ -304,7 +351,10 @@ static void host_set_enum(Cpu *c) {   // (mgr, hash, ctx, key)
     uint32_t want = (uint32_t)c->x[1];
     hashes(c);
     for (int i = 0; i < r->n; i++)
-        if (g_hash[i] == want) choice_set(r, i);
+        if (g_hash[i] == want) {
+            choice_set(r, i);
+            if (r->get == page_get && live_mode()) show_page(c);
+        }
     c->x[0] = 1;
 }
 
