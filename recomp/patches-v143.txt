@@ -1279,3 +1279,20 @@ site lightning main 62b3d8 bd4ccd09 bd4ccd09 f001a52a f943e54a f940654a bd403942
 site lightning main 62b51c bd4ccd01 bd4ccd01 f001a52a f943e54a f940654a bd403942 1e2e1003 1e237842 1e220821   # ldr s1, [x8, #0xccc] (0.01)
 #   each: the game's load; adrp x10, main+0x3ad2000; ldr x10, [x10, #0x7c8]; ldr x10, [x10, #0xc8];
 #   ldr s3 (s2), [x10, #0x38] (ratio); fmov s4 (s3), #1.0; fminnm (ratio, 1.0); fmul (chance * ratio)
+
+# The port's settings in the game's options screen (runtime/game_menu.c): the options list's count adds the port's
+# rows to the list, and the texts and values of the screen's rows go to host functions that answer for the port's rows
+# and call the game's functions for the game's own. Only calls inside the options screen and its row classes.
+set gamemenu TOTK_GAME_MENU      1
+site gamemenu main 218bba4 97fbf81c 94655097   # builder: list count: bl 0x2089c14 -> page+0xe00
+site gamemenu main 218c5fc 97fbf586 94654e01   # row setup: list count: bl 0x2089c14 -> page+0xe00
+site gamemenu main 218d120 97fbf2bd 94654b38   # focus: list count: bl 0x2089c14 -> page+0xe00
+site gamemenu main 218d41c 97fbf1fe 94654a79   # refresh: list count: bl 0x2089c14 -> page+0xe00
+site gamemenu main 212c720 97a9dee8 9466cdbc   # toggle row: label: bl 0xba42c0 -> page+0xe10
+site gamemenu main 212bf88 97a9e0ce 9466cfa2   # selection row: label: bl 0xba42c0 -> page+0xe10
+site gamemenu main 212c144 97a9e05f 9466cf33   # selection row: choice: bl 0xba42c0 -> page+0xe10
+site gamemenu main 218c7a8 97a85ec6 94654d9a   # description: bl 0xba42c0 -> page+0xe10
+site gamemenu main 212c77c 97a309bd 9466cda9   # toggle row: get bool: bl 0x9eee70 -> page+0xe20
+site gamemenu main 212c898 979fdd22 9466cd66   # toggle row: set bool: bl 0x923d20 -> page+0xe30
+site gamemenu main 212bfe4 97a150a9 9466cf97   # selection row: get enum: bl 0x980288 -> page+0xe40
+site gamemenu main 212c5a0 97810f1c 9466ce2c   # selection row: set enum: bl 0x170210 -> page+0xe50
