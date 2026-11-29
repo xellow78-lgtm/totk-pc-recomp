@@ -234,8 +234,9 @@ static void rows_init(void) {
     separator();
     {
         Row *r = add_own(ROW_CHOICE, NULL, "PC settings",
-                         "Which page of the port's settings follows. Close Options and open it again to see the page "
-                         "you picked.",
+                         live_mode() ? "Which page of the port's settings follows."
+                                     : "Which page of the port's settings follows. Close Options and open it again to "
+                                       "see the page you picked.",
                          NULL);
         r->get = page_get, r->set = page_set, r->n = PAGE_COUNT;
         for (int i = 0; i < PAGE_COUNT; i++) snprintf(r->lit[i], sizeof r->lit[i], "%s", PAGE_NAMES[i]);

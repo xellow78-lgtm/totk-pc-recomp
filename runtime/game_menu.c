@@ -70,21 +70,27 @@ static uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr
 static void wr32(uint64_t a, uint32_t v) { memcpy((void *)(uintptr_t)a, &v, 4); }
 static void wr64(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8); }
 
+static int live_mode(void);
 #include "game_menu_rows.h"
 
 // ---- the list: the game's items, then a separator, the page row and the rows of the page it names
 // The game's own list stays where the game keeps it (g_game_items, g_game_n); the merged copy (g_items) is made once,
-// big enough for every page, and rewritten when the options screen is built (the builder's count call), so a page picked
-// in the page row shows the next time the screen opens. The screen's other count calls see the list as it was built.
+// big enough for every page, and rewritten when the options screen is built (the builder's count call).
+//
+// TOTK_GAME_MENU_LIVE picks how a page picked in the page row shows. 0: the next time the screen is built (close
+// Options and open it again). 1: at once. Then the builder gets every page's rows, so the screen makes enough buttons
+// of each kind for any page, and once the screen has placed them (live_apply) the list keeps the current page's rows
+// only, the screen's slot table follows it, the buttons nobody uses go out of sight, and the screen places and binds
+// the rest again with its own functions.
 #define SITE_BUILDER G(0x218bba4ull)   // the builder's call of the list count (recomp/patches-v143.txt, gamemenu)
-// TOTK_GAME_MENU_LIVE (an experiment, 0 by default): with 1 or 2 every page's rows are in the list and the ones of the
-// other pages hidden through their CheckGameData key (+0x24, HIDE_KEY: no GameData flag, so the screen's check reads
-// false), and a page picked in the page row shows at once: the screen's own pass that binds the shown items to its
-// buttons runs again (1: the one the game calls from outside, main+0x218d3e0; 2: the one that also sets the caption,
-// the guides and the focus, main+0x218c5c0). 0: the page shows the next time the screen is built.
-#define HIDE_KEY 0x50480000u
+#define SITE_SETUP G(0x218c5fcull)     // the open pass's call (main+0x218c5c0): it binds the buttons right after
+#define SITE_REBIND G(0x218d41cull)    // the rebind pass's call (main+0x218d3e0): the same
 #define G_SCREEN_REBIND G(0x218d3e0ull)
-#define G_SCREEN_SETUP G(0x218c5c0ull)
+#define G_SCREEN_LAYOUT G(0x218c2c4ull)
+#define G_PANE_FIND G(0x406760ull)                    // (pane, "path") -> the pane of that name below it, or 0
+#define G_NAME_BTN_WIDTH G(0x2c79734ull)              // "N_BtnWidth_00"
+#define G_NAME_BTN_SPACE G(0x2c9259dull)              // "N_BtnSpace_00"
+#define G_NAME_SEP_WIDTH G(0x2c36e84ull)              // "Pa_Separator_00/N_SeparatorWidth_00"
 static int g_live = -1;
 static uint64_t g_screen;   // the options screen, as the builder holds it (x20 at SITE_BUILDER)
 
@@ -92,11 +98,10 @@ static int live_mode(void) {
     if (g_live < 0) {
         const char *v = cfg_get("TOTK_GAME_MENU_LIVE");
         g_live = v && *v ? atoi(v) : 0;
-        if (g_live < 0 || g_live > 2) g_live = 0;
+        if (g_live < 0 || g_live > 1) g_live = 0;
     }
     return g_live;
 }
-static int row_hidden(int r) { return live_mode() && rows[r].page >= 0 && rows[r].page != g_page; }
 static uint64_t g_items, g_game_items, g_list;
 static int g_item_row[1024];   // the port's item k - g_game_n: its row
 static uint32_t g_game_n, *g_choices;
@@ -113,8 +118,28 @@ static void put_item(uint8_t *it, int r, uint32_t index) {
     wr32((uint64_t)(uintptr_t)it + 0x14, 0);
     wr64((uint64_t)(uintptr_t)it + 0x18, row->kind == ROW_CHOICE ? (uint64_t)(uintptr_t)g_choices : 0);
     wr32((uint64_t)(uintptr_t)it + 0x20, row->kind == ROW_SEPARATOR ? 0 : KEY_BASE + (uint32_t)r);
-    wr32((uint64_t)(uintptr_t)it + 0x24, row_hidden(r) ? HIDE_KEY : 0);
+    wr32((uint64_t)(uintptr_t)it + 0x24, 0);
 }
+
+static int row_on_page(int r) { return rows[r].page < 0 || rows[r].page == g_page; }
+
+// Writes the game's items and the port's rows into g_items: every page's rows (all) or the page's own.
+static uint32_t fill_list(uint64_t list, int all) {
+    uint8_t *items = (uint8_t *)(uintptr_t)g_items;
+    memcpy(items, (const void *)(uintptr_t)g_game_items, (size_t)g_game_n * ITEM_SIZE);
+    uint32_t k = g_game_n;
+    for (int r = 0; r < n_rows; r++)
+        if (all || row_on_page(r)) {
+            put_item(items + (size_t)k * ITEM_SIZE, r, k);
+            if (k - g_game_n < sizeof g_item_row / sizeof *g_item_row) g_item_row[k - g_game_n] = r;
+            k++;
+        }
+    wr64(list + 8, g_items);
+    wr32(list, k);
+    return k;
+}
+
+static int g_fresh;   // the screen was built with every page's rows and live_apply has not run on it yet
 
 static void extend(uint64_t list, int building) {
     if (!list) return;
@@ -151,17 +176,7 @@ static void extend(uint64_t list, int building) {
     }
     if (building) {
         if (g_page_next != g_page) g_page = g_page_next;
-        uint8_t *items = (uint8_t *)(uintptr_t)g_items;
-        memcpy(items, (const void *)(uintptr_t)g_game_items, (size_t)g_game_n * ITEM_SIZE);
-        uint32_t k = g_game_n;
-        for (int r = 0; r < n_rows; r++)
-            if (live_mode() || rows[r].page < 0 || rows[r].page == g_page) {
-                put_item(items + (size_t)k * ITEM_SIZE, r, k);
-                if (k - g_game_n < sizeof g_item_row / sizeof *g_item_row) g_item_row[k - g_game_n] = r;
-                k++;
-            }
-        wr64(list + 8, g_items);
-        wr32(list, k);
+        uint32_t k = fill_list(list, live_mode());
         static int last_page = -2;
         if (last_page != g_page) {
             rt_log("game menu: page %d, %u rows of the port's settings after the game's %u", g_page, k - g_game_n,
@@ -172,23 +187,161 @@ static void extend(uint64_t list, int building) {
     plat_mutex_unlock(&g_lock);
 }
 
-// Live paging: the port's items take the CheckGameData key of the page now shown, then the screen binds its buttons
-// again (see TOTK_GAME_MENU_LIVE above)
-static void show_page(Cpu *c) {
-    plat_mutex_lock(&g_lock);
-    g_page = g_page_next;
-    uint32_t count = g_items ? rd32(g_list) : 0;
-    for (uint32_t k = g_game_n; k < count && k - g_game_n < sizeof g_item_row / sizeof *g_item_row; k++)
-        wr32(g_items + (uint64_t)k * ITEM_SIZE + 0x24, row_hidden(g_item_row[k - g_game_n]) ? HIDE_KEY : 0);
-    plat_mutex_unlock(&g_lock);
-    if (!g_screen) return;
-    rt_log("game menu: page %d shown at once (live %d)", g_page, live_mode());
-    rt_call(c, live_mode() == 2 ? G_SCREEN_SETUP : G_SCREEN_REBIND, 1, g_screen);
+// ---- live paging (TOTK_GAME_MENU_LIVE 1)
+// The screen (main+0x218bb10 builds it) keeps, per shown item in list order, a slot {ButtonType, the index among the
+// buttons of that type} at +0x1e8 (count +0x1e0), and its buttons at +0x1b8 (toggles, count +0x1b0), +0x1c8
+// (selections, +0x1c0), +0x1d8 (separators, +0x1d0) and +0x1a8 (the one Button). Its layout pass (main+0x218c2c4)
+// walks the slots from the top of the slide area (+0x1fc) down and adds each slot's offset to the y of the button's
+// pane (a button's: [[button+0x20]+0x18]; a separator's: [separator+0x18]); it also sets the scroll range (+0x204)
+// and the scroll bar and clears the scroll offset (+0x200). Scrolling (main+0x218cd84) adds the same amount to every
+// slot's pane. The binding passes give the k-th shown item of a type the k-th button of that type.
+// So the first live_apply after a build reads back where each pane sits without its offset (base), and every
+// live_apply puts the panes of the new slots at their base, the others far below and invisible, and runs the
+// screen's layout pass again; the pane offsets (+0x34 the translation's y, +0x58 the flags: bit 0 visible, bit 4 the
+// matrix to update) are nn::ui2d::Pane's.
+#define MAX_BUTTONS 1024
+typedef struct {
+    uint64_t pane;
+    float base;
+    uint8_t visible;
+} Slot;
+static Slot g_slot[4][MAX_BUTTONS];   // by ButtonType and the index among the buttons of that type
+static uint32_t g_game_slots;         // the screen's slots of the game's own items (the shown ones)
+static int g_in_apply;
+
+static float rdf(uint64_t a) { float v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
+static void wrf(uint64_t a, float v) { memcpy((void *)(uintptr_t)a, &v, 4); }
+
+static uint64_t slot_object(uint64_t s, uint32_t kind, uint32_t index) {
+    static const uint32_t arrays[4] = {0x1b0, 0x1c0, 0, 0x1d0};
+    if (kind == 2) return rd64(s + 0x1a8);
+    if (kind > 3 || index >= rd32(s + arrays[kind])) return 0;
+    return rd64(rd64(s + arrays[kind] + 8) + 8ull * index);
 }
 
+static float pane_height(Cpu *c, uint64_t pane, uint64_t name) {
+    uint64_t p = pane ? rt_call(c, G_PANE_FIND, 2, pane, name) : 0;
+    return p ? rdf(p + 0x54) : 0.0f;
+}
+
+// Reads back each slot pane's base from the layout the screen made: the same walk as main+0x218c2c4.
+static int live_capture(Cpu *c, uint64_t s) {
+    memset(g_slot, 0, sizeof g_slot);
+    uint32_t n = rd32(s + 0x1e0);
+    uint64_t tab = rd64(s + 0x1e8);
+    if (!n || !tab || n < (uint32_t)n_rows) return 0;
+    g_game_slots = n - (uint32_t)n_rows;   // every port row is shown (CheckGameData 0)
+    float space = pane_height(c, rd64(s + 0x28), G_NAME_BTN_SPACE);
+    float sep = pane_height(c, rd64(s + 0x28), G_NAME_SEP_WIDTH);
+    float y = rdf(s + 0x1fc), scroll = rdf(s + 0x200);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t kind = rd32(tab + 8ull * i), index = rd32(tab + 8ull * i + 4);
+        if (kind > 3) {   // the layout pass places nothing for these but still steps by the spacing
+            y -= space;
+            continue;
+        }
+        uint64_t o = slot_object(s, kind, index), pane = 0;
+        float at;
+        if (kind == 3) {
+            y -= sep;
+            at = y + sep * 0.5f;
+            pane = o ? rd64(o + 0x18) : 0;
+        } else {
+            float h = o ? pane_height(c, rd64(o + 0x20), G_NAME_BTN_WIDTH) : 0.0f;
+            y -= h;
+            at = y + h * 0.5f;
+            pane = o && rd64(o + 0x20) ? rd64(rd64(o + 0x20) + 0x18) : 0;
+        }
+        y -= space;
+        if (pane && index < MAX_BUTTONS) {
+            Slot *sl = &g_slot[kind][index];
+            sl->pane = pane;
+            sl->base = rdf(pane + 0x34) - at - scroll;
+            sl->visible = *(uint8_t *)(uintptr_t)(pane + 0x58) & 1;
+        }
+    }
+    return 1;
+}
+
+static void pane_put(const Slot *sl, float y, int visible) {
+    uint8_t *flags = (uint8_t *)(uintptr_t)(sl->pane + 0x58);
+    wrf(sl->pane + 0x34, y);
+    *flags = (uint8_t)((*flags & ~1u) | (visible ? 1u : 0u) | 0x10u);
+}
+
+// Shows the current page in the screen s: the list, the slots, the panes, the layout; then binds the buttons again
+// unless the caller is about to (the open pass and the rebind pass bind right after their count call).
+static void live_apply(Cpu *c, uint64_t s, int bind) {
+    if (!s || !g_list || !g_items || g_in_apply) return;
+    g_in_apply = 1;
+    plat_mutex_lock(&g_lock);
+    int ok = 1;
+    if (g_fresh) {
+        ok = live_capture(c, s);
+        g_fresh = 0;
+    }
+    uint64_t tab = rd64(s + 0x1e8);
+    if (ok && tab) {
+        g_page = g_page_next;
+        uint32_t k = fill_list(g_list, 0);
+        // the slots: the game's as built, then the page's rows, each type numbered on from the game's
+        uint32_t next[4] = {0, 0, 0, 0};
+        for (uint32_t i = 0; i < g_game_slots; i++) {
+            uint32_t kind = rd32(tab + 8ull * i), index = rd32(tab + 8ull * i + 4);
+            if (kind < 4 && index + 1 > next[kind]) next[kind] = index + 1;
+        }
+        uint8_t used[4][MAX_BUTTONS];
+        memset(used, 0, sizeof used);
+        for (uint32_t i = 0; i < g_game_slots; i++) {
+            uint32_t kind = rd32(tab + 8ull * i), index = rd32(tab + 8ull * i + 4);
+            if (kind < 4 && index < MAX_BUTTONS) used[kind][index] = 1;
+        }
+        uint32_t n = g_game_slots;
+        for (uint32_t j = g_game_n; j < k; j++) {
+            uint32_t kind = (uint32_t)rows[g_item_row[j - g_game_n]].kind;
+            uint32_t index = kind == 2 ? 0 : next[kind]++;
+            wr32(tab + 8ull * n, kind);
+            wr32(tab + 8ull * n + 4, index);
+            if (index < MAX_BUTTONS) used[kind][index] = 1;
+            n++;
+        }
+        wr32(s + 0x1e0, n);
+        // the panes: the used ones at their base (the layout pass adds their offsets), the others out of sight
+        for (int kind = 0; kind < 4; kind++)
+            for (int i = 0; i < MAX_BUTTONS; i++) {
+                const Slot *sl = &g_slot[kind][i];
+                if (!sl->pane) continue;
+                if (used[kind][i]) pane_put(sl, sl->base, sl->visible);
+                else pane_put(sl, sl->base - 100000.0f, 0);
+            }
+        rt_log("game menu: page %d shown at once: %u slots, %u of the port's", g_page, n, n - g_game_slots);
+    }
+    plat_mutex_unlock(&g_lock);
+    if (ok && tab) {
+        rt_call(c, G_SCREEN_LAYOUT, 1, s);
+        if (bind) rt_call(c, G_SCREEN_REBIND, 1, s);
+    } else {
+        rt_log("game menu: the screen's slots do not match the list; the page shows when Options opens again");
+    }
+    g_in_apply = 0;
+}
+
+// A page picked in the page row (live): the screen scrolls to the focused row itself once the selection returns
+// (main+0x218cd84 from its input pass).
+static void show_page(Cpu *c) {
+    if (g_screen) live_apply(c, g_screen, 1);
+}
+
+#define SITE_FOCUS G(0x218d120ull)   // the focus pass's call (main+0x218d0cc): the screen in x20
 static void host_list(Cpu *c) {
-    if (c->x[30] - 4 == SITE_BUILDER) g_screen = c->x[20], g_list = c->x[0];
-    extend(c->x[0], c->x[30] - 4 == SITE_BUILDER);
+    uint64_t site = c->x[30] - 4;
+    if (site == SITE_BUILDER) g_screen = c->x[20], g_list = c->x[0];
+    extend(c->x[0], site == SITE_BUILDER);
+    if (site == SITE_BUILDER) g_fresh = live_mode();
+    // the first count call of this screen after it placed its buttons (the layout pass set the scroll bar, +0x208)
+    uint64_t s = site == SITE_SETUP || site == SITE_REBIND ? c->x[19] : site == SITE_FOCUS ? c->x[20] : 0;
+    if (g_fresh && !g_in_apply && s && s == g_screen && rd64(s + 0x208))
+        live_apply(c, s, site == SITE_FOCUS);
     c->x[0] = rt_call(c, G_LIST_COUNT, 1, c->x[0]);
 }
 
