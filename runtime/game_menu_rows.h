@@ -1,39 +1,61 @@
-// The port's rows of the game's options screen (game_menu.c includes this once): the settings of the F1 menu's tabs
-// (ui/menu.cpp) in their order, a separator between tabs and groups. What a row of the game cannot show stays in the
-// F1 menu: the graphics card list, key bindings, amiibo files, the Advanced tab.
+// The port's rows of the game's options screen (game_menu.c includes this once): the F1 menu's tabs (ui/menu.cpp) as
+// pages, picked in the page row that follows the game's own rows: Graphics, Game, Controls, Advanced, Mods and Cheats.
+// What a row of the game cannot show stays in the F1 menu: the graphics card list, key bindings, amiibo files, thread
+// counts and file paths, the mods' order.
 //
 // The game's rows are a switch (two values) or a selection between arrows that stops at both ends; a setting with a
 // range (a slider in the F1 menu) becomes a selection over at most MAX_CHOICES steps of it.
 #pragma once
 
 enum { ROW_TOGGLE = 0, ROW_CHOICE = 1, ROW_SEPARATOR = 3 };   // the game's ButtonType values
-typedef struct {
+enum { PAGE_GRAPHICS, PAGE_GAME, PAGE_CONTROLS, PAGE_ADVANCED, PAGE_MODS, PAGE_CHEATS, PAGE_COUNT };
+typedef struct Row Row;
+struct Row {
     int kind;
-    const char *key;        // the cfg setting
+    int page;               // PAGE_*; -1 shown on every page (the page row)
+    const char *key;        // the cfg setting; NULL for a row with its own reader (get) and writer (set)
     const char *fallback;   // the setting that applies while key is unset (the sticks' dead zones), or NULL
     UiTextId label, desc;
-    const char *label_s, *desc_s;   // literal texts in place of label and desc (a setting the catalog lacks)
+    const char *label_s, *desc_s;   // literal texts in place of label and desc (a setting the catalog lacks, a mod)
     const char *def;                // the value while key is unset, for a setting without a cfg_meta row
+    int (*get)(const Row *r);       // the toggle's state or the choice's index, for a row without key
+    void (*set)(const Row *r, int v);
+    int arg;                        // the mod's or the cheat's index
     int n;                            // choices
     const char *vals[MAX_CHOICES];    // "" unsets the key (the automatic choice)
     UiTextId names[MAX_CHOICES];      // catalog names, or 0 with the text in lit
     char lit[MAX_CHOICES][32];
     char val_buf[MAX_CHOICES][16];
-} Row;
+    char desc_buf[192];
+};
 
-static Row rows[128];
+static Row rows[400];
 static int n_rows;
+static int g_page, g_page_next;   // the page the list shows, the one the page row picked (game_menu.c extend)
+static int g_cur_page;            // the page rows_init is filling
 
 static Row *add(int kind, const char *key, UiTextId label, UiTextId desc) {
-    if (n_rows >= (int)(sizeof rows / sizeof *rows)) return &rows[n_rows - 1];   // (never: the table below is fixed)
+    static Row skipped;   // a key this build's settings lack: cfg_value would stop the game, so the row is left out
+    if (n_rows >= (int)(sizeof rows / sizeof *rows) || (key && !cfg_meta(key))) {
+        memset(&skipped, 0, sizeof skipped);
+        return &skipped;
+    }
     Row *r = &rows[n_rows++];
     memset(r, 0, sizeof *r);
-    r->kind = kind, r->key = key, r->label = label, r->desc = desc;
+    r->kind = kind, r->key = key, r->label = label, r->desc = desc, r->page = g_cur_page;
+    return r;
+}
+// A row whose texts and default are its own: a setting without a cfg_meta row, a mod, a cheat
+static Row *add_own(int kind, const char *key, const char *label, const char *desc, const char *def) {
+    if (n_rows >= (int)(sizeof rows / sizeof *rows)) return add(kind, NULL, 0, 0);
+    Row *r = &rows[n_rows++];
+    memset(r, 0, sizeof *r);
+    r->kind = kind, r->key = key, r->label_s = label, r->desc_s = desc, r->def = def, r->page = g_cur_page;
     return r;
 }
 static void separator(void) {
-    if (n_rows && rows[n_rows - 1].kind != ROW_SEPARATOR) add(ROW_SEPARATOR, NULL, 0, 0);
-    if (!n_rows) add(ROW_SEPARATOR, NULL, 0, 0);
+    if (n_rows && rows[n_rows - 1].kind == ROW_SEPARATOR && rows[n_rows - 1].page == g_cur_page) return;
+    add(ROW_SEPARATOR, NULL, 0, 0);
 }
 static void toggle(const char *key, UiTextId label, UiTextId desc) { add(ROW_TOGGLE, key, label, desc); }
 
@@ -87,16 +109,66 @@ static void numbers(const char *key, UiTextId label, UiTextId desc, double lo, d
         numbers(key, label, desc, 0, 0, 0, fmt, l_, (int)(sizeof l_ / sizeof *l_));                                   \
     } while (0)
 
+// ---- rows with their own reader and writer: the page row, the mods, the cheats
+static const char *const PAGE_NAMES[PAGE_COUNT] = {"Graphics", "Game", "Controls", "Advanced", "Mods", "Cheats"};
+static int page_get(const Row *r) { return g_page_next; }
+static void page_set(const Row *r, int v) { g_page_next = v >= 0 && v < PAGE_COUNT ? v : 0; }
+
+static int mod_get(const Row *r) {
+    const ModInfo *m = mods_at(r->arg);
+    return m && m->enabled;
+}
+static void mod_set(const Row *r, int on) {
+    mods_set_enabled(r->arg, on);
+    if (!cfg_save()) rt_log("game menu: could not write totk.ini; the mod switch holds for this session");
+}
+static int cheat_get(const Row *r) { return cheats_on(r->arg); }
+static void cheat_set(const Row *r, int on) {
+    cheats_set(r->arg, on);
+    if (!cfg_save()) rt_log("game menu: could not write totk.ini; the cheat switch holds for this session");
+}
+
 static void rows_init(void) {
-    // Graphics: the Screen tab of the F1 menu (ui/menu.cpp tab_screen), the window rows and the GPU list left out
+    // The page row, after a separator from the game's own rows
+    g_cur_page = -1;
     separator();
+    {
+        Row *r = add_own(ROW_CHOICE, NULL, "PC settings",
+                         "Which page of the port's settings follows. Close Options and open it again to see the page "
+                         "you picked.",
+                         NULL);
+        r->get = page_get, r->set = page_set, r->n = PAGE_COUNT;
+        for (int i = 0; i < PAGE_COUNT; i++) snprintf(r->lit[i], sizeof r->lit[i], "%s", PAGE_NAMES[i]);
+    }
+
+    // Graphics: the Screen tab (ui/menu.cpp tab_screen), the graphics card list left out
+    g_cur_page = PAGE_GRAPHICS;
+    separator();
+    toggle("TOTK_FULLSCREEN", UI_MENU_FULLSCREEN, UI_MENU_FULLSCREEN_DESC);
+    {
+        static const char *const v[] = {"1280x720", "1600x900", "1920x1080", "2560x1440", "3200x1800", "3840x2160"};
+        static const char *const t[] = {"1280 × 720", "1600 × 900", "1920 × 1080", "2560 × 1440", "3200 × 1800",
+                                        "3840 × 2160"};
+        list_choice("TOTK_WINDOW_SIZE", UI_MENU_WINDOW_SIZE, UI_MENU_WINDOW_SIZE_DESC, 6, v, NULL, t);
+    }
+    static const UiTextId present[] = {UI_MENU_PRESENT_MAILBOX, UI_MENU_PRESENT_VSYNC, UI_MENU_PRESENT_IMMEDIATE};
+    meta_choice("TOTK_VK_PRESENT", UI_MENU_PRESENT, UI_MENU_PRESENT_DESC, present, 3);
     static const UiTextId perf[] = {UI_MENU_PERF_OFF, UI_MENU_PERF_FPS, UI_MENU_PERF_FULL};
     meta_choice("TOTK_PERF_OVERLAY", UI_MENU_PERF_OVERLAY, UI_MENU_PERF_OVERLAY_DESC, perf, 3);
     {
-        static const char *const v[] = {"30", "40", "45", "60", "90", "120", "144", "display"};
-        static const UiTextId id[] = {UI_MENU_FPS_30, UI_MENU_FPS_40,  UI_MENU_FPS_45,  UI_MENU_FPS_60,
-                                      UI_MENU_FPS_90, UI_MENU_FPS_120, UI_MENU_FPS_144, UI_MENU_FPS_DISPLAY};
-        list_choice("TOTK_FPS_LIMIT", UI_MENU_FPS_LIMIT, UI_MENU_FPS_LIMIT_DESC, 8, v, id, NULL);
+        static const char *const v[] = {"1280x720", "1600x900", "1920x1080", "2560x1440", "3200x1800", "3840x2160",
+                                        "2560x1080", "3440x1440", "3840x1600", "5120x2160", "1280x800", "1680x1050",
+                                        "1920x1200", "2560x1600"};
+        enum { N = sizeof v / sizeof *v };
+        static char t[N][32];
+        static const char *tp[N];
+        for (int i = 0; i < N; i++) {
+            int w = 0, h = 0;
+            sscanf(v[i], "%dx%d", &w, &h);
+            snprintf(t[i], sizeof t[i], "%d × %d", w, h);   // U+00D7, the multiplication sign
+            tp[i] = t[i];
+        }
+        list_choice("TOTK_OUTPUT_RES", UI_MENU_OUTPUT_RES, UI_MENU_OUTPUT_RES_DESC, N, v, NULL, tp);
     }
     {
         static const char *const v[] = {"game", "50", "67", "75", "100", "125", "150", "200"};
@@ -124,11 +196,10 @@ static void rows_init(void) {
     separator();   // view and detail
     numbers("TOTK_FOV", UI_MENU_FOV, UI_MENU_FOV_DESC, 70, 140, 5, "%.0f %%", NULL, 0);
     {
-        Row *r = add(ROW_CHOICE, "TOTK_DRAW_DISTANCE", 0, 0);
-        r->label_s = "Draw distance";
-        r->desc_s = "How far away enemies, animals, NPCs and objects are drawn and loaded, in percent of the game's. "
-                    "Higher costs CPU time.";
-        r->def = "100";
+        Row *r = add_own(ROW_CHOICE, "TOTK_DRAW_DISTANCE", "Draw distance",
+                         "How far away enemies, animals, NPCs and objects are drawn and loaded, in percent of the "
+                         "game's. Higher costs CPU time.",
+                         "100");
         static const char *const v[] = {"100", "125", "150", "175", "200"};
         r->n = 5;
         for (int i = 0; i < r->n; i++) r->vals[i] = v[i], snprintf(r->lit[i], sizeof r->lit[i], "%s %%", v[i]);
@@ -146,6 +217,8 @@ static void rows_init(void) {
         static const char *const t[] = {"", "2x", "4x", "8x", "16x"};
         list_choice("TOTK_ANISO", UI_MENU_ANISO, UI_MENU_ANISO_DESC, 5, v, id, t);
     }
+    static const UiTextId aspect[] = {UI_MENU_ASPECT_FIT, UI_MENU_ASPECT_STRETCH};
+    meta_choice("TOTK_ASPECT", UI_MENU_ASPECT, UI_MENU_ASPECT_DESC, aspect, 2);
     separator();   // shadows
     {
         static const char *const v[] = {"game", "256", "512", "768", "1024", "1536", "2048"};
@@ -173,8 +246,7 @@ static void rows_init(void) {
     static const UiTextId surface[] = {UI_MENU_REFLECTIONS_OFF, UI_MENU_SURFACE_REFLECTIONS_SOFT,
                                        UI_MENU_SURFACE_REFLECTIONS_SHARP};
     meta_choice("TOTK_SURFACE_REFLECTIONS", UI_MENU_SURFACE_REFLECTIONS, UI_MENU_SURFACE_REFLECTIONS_DESC, surface, 3);
-    if (cfg_meta("TOTK_MOTION_BLUR"))   // cfg_value needs its row
-        numbers("TOTK_MOTION_BLUR", UI_MENU_MOTION_BLUR, UI_MENU_MOTION_BLUR_DESC, 0, 200, 25, "%.0f %%", NULL, 0);
+    numbers("TOTK_MOTION_BLUR", UI_MENU_MOTION_BLUR, UI_MENU_MOTION_BLUR_DESC, 0, 200, 25, "%.0f %%", NULL, 0);
 #endif
     separator();   // colour
     static const UiTextId color[] = {UI_MENU_COLOR_DEFAULT, UI_MENU_COLOR_VIVID, UI_MENU_COLOR_CLARITY,
@@ -186,8 +258,162 @@ static void rows_init(void) {
     numbers("TOTK_COLOR_SATURATION", UI_MENU_COLOR_SATURATION, UI_MENU_COLOR_SATURATION_DESC, 50, 200, 10, "%.0f %%",
             NULL, 0);
     numbers("TOTK_COLOR_GAMMA", UI_MENU_COLOR_GAMMA, UI_MENU_COLOR_GAMMA_DESC, 0.8, 1.2, 0.05, "%.2f", NULL, 0);
-}
+    separator();   // HDR
+    toggle("TOTK_HDR", UI_MENU_HDR, UI_MENU_HDR_DESC);
+    NUMS("TOTK_HDR_PEAK_NITS", UI_MENU_HDR_PEAK, UI_MENU_HDR_PEAK_DESC, "%.0f", 400, 600, 800, 1000, 1500, 2000, 3000,
+         4000, 10000);
+    NUMS("TOTK_HDR_GAME_NITS", UI_MENU_HDR_GAME, UI_MENU_HDR_GAME_DESC, "%.0f", 80, 100, 150, 200, 250, 300, 400, 500);
+    NUMS("TOTK_HDR_UI_NITS", UI_MENU_HDR_UI, UI_MENU_HDR_UI_DESC, "%.0f", 80, 100, 150, 200, 250, 300, 400, 500);
 
+    // Game (tab_game)
+    g_cur_page = PAGE_GAME;
+    separator();
+    {
+        static const char *const v[] = {"30", "40", "45", "60", "90", "120", "144", "display"};
+        static const UiTextId id[] = {UI_MENU_FPS_30, UI_MENU_FPS_40,  UI_MENU_FPS_45,  UI_MENU_FPS_60,
+                                      UI_MENU_FPS_90, UI_MENU_FPS_120, UI_MENU_FPS_144, UI_MENU_FPS_DISPLAY};
+        list_choice("TOTK_FPS_LIMIT", UI_MENU_FPS_LIMIT, UI_MENU_FPS_LIMIT_DESC, 8, v, id, NULL);
+    }
+    static const UiTextId frame_gen[] = {UI_MENU_FRAME_GEN_OFF, UI_MENU_FRAME_GEN_FSR3};
+    meta_choice("TOTK_FRAME_GEN", UI_MENU_FRAME_GEN, UI_MENU_FRAME_GEN_DESC, frame_gen, 2);
+    toggle("TOTK_FRAME_QUEUE", UI_MENU_FRAME_QUEUE, UI_MENU_FRAME_QUEUE_DESC);
+    {
+        UiGameLang langs[16];
+        int n = ui_text_game_langs(rt_game_version, langs, 16);
+        static const char *v[17];
+        static UiTextId id[17];
+        v[0] = "", id[0] = UI_MENU_GAME_LANG_AUTO;
+        for (int i = 0; i < n; i++) v[i + 1] = langs[i].code, id[i + 1] = langs[i].name;
+        list_choice("TOTK_LANG", UI_MENU_GAME_LANG, UI_MENU_GAME_LANG_DESC, n + 1, v, id, NULL);
+    }
+    static const UiTextId mode[] = {UI_MENU_MODE_DOCKED, UI_MENU_MODE_HANDHELD};
+    meta_choice("TOTK_OPERATION_MODE", UI_MENU_OPERATION_MODE, UI_MENU_OPERATION_MODE_DESC, mode, 2);
+    toggle("TOTK_ASSUME_FOCUS", UI_MENU_ASSUME_FOCUS, UI_MENU_ASSUME_FOCUS_DESC);
+
+    // Controls (tab_controls), key binding left out
+    g_cur_page = PAGE_CONTROLS;
+    separator();
+    static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX};
+    meta_choice("TOTK_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, UI_MENU_PAD_LAYOUT_DESC, layout, 3);
+    static const UiTextId prompts[] = {UI_MENU_PROMPTS_NINTENDO, UI_MENU_PROMPTS_XBOX, UI_MENU_PROMPTS_PLAYSTATION,
+                                       UI_MENU_PROMPTS_PC};
+    meta_choice("TOTK_PROMPTS", UI_MENU_PROMPTS, UI_MENU_PROMPTS_DESC, prompts, 4);
+    toggle("TOTK_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
+    toggle("TOTK_GYRO_AUTO_BIAS", UI_MENU_GYRO_AUTO_BIAS, UI_MENU_GYRO_AUTO_BIAS_DESC);
+    numbers("TOTK_RUMBLE_STRENGTH", UI_MENU_RUMBLE_STRENGTH, UI_MENU_RUMBLE_STRENGTH_DESC, 0, 300, 20, "%.0f %%", NULL,
+            0);
+    numbers("TOTK_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, UI_MENU_RUMBLE_CURVE_DESC, 0.2, 1.5, 0.1, "%.2f", NULL, 0);
+    toggle("TOTK_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
+    separator();   // mouse and keyboard
+    static const UiTextId mouse_modes[] = {UI_MENU_MOUSE_STICK, UI_MENU_MOUSE_DIRECT};
+    meta_choice("TOTK_MOUSE_MODE", UI_MENU_MOUSE_MODE, UI_MENU_MOUSE_MODE_DESC, mouse_modes, 2);
+    NUMS("TOTK_MOUSE_SENS", UI_MENU_MOUSE_SENS, UI_MENU_MOUSE_SENS_DESC, "%.2g", 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5,
+         3, 4, 5, 7, 10);
+    toggle("TOTK_MENU_CURSOR", UI_MENU_MENU_CURSOR, UI_MENU_MENU_CURSOR_DESC);
+    toggle("TOTK_MAP_CLICK", UI_MENU_MAP_CLICK, UI_MENU_MAP_CLICK_DESC);
+    toggle("TOTK_DIALOGUE_CLICK", UI_MENU_DIALOGUE_CLICK, UI_MENU_DIALOGUE_CLICK_DESC);
+    toggle("TOTK_POINTER_IMAGE", UI_MENU_POINTER_IMAGE, UI_MENU_POINTER_IMAGE_DESC);
+    toggle("TOTK_QUICKSAVE", UI_MENU_QUICKSAVE, UI_MENU_QUICKSAVE_DESC);
+    {
+        static const char *const v[] = {"none", "lshift", "lalt", "lctrl", "tab", "capslock"};
+        static const UiTextId id[] = {UI_MENU_OFF, 0, 0, 0, 0, 0};
+        static const char *const t[] = {"", "Shift", "Alt", "Ctrl", "Tab", "Caps Lock"};
+        list_choice("TOTK_WALK_KEY", UI_MENU_WALK_KEY, UI_MENU_WALK_KEY_DESC, 6, v, id, t);
+    }
+    numbers("TOTK_WALK_SCALE", UI_MENU_WALK_SCALE, UI_MENU_WALK_SCALE_DESC, 0.2, 0.9, 0.05, "%.2f", NULL, 0);
+    separator();   // analog sticks
+    numbers("TOTK_LSTICK_DEADZONE", UI_MENU_LSTICK_DEADZONE, UI_MENU_STICK_DEADZONE_DESC, 0, 38, 2, "%.0f %%", NULL, 0);
+    if (n_rows && rows[n_rows - 1].key && !strcmp(rows[n_rows - 1].key, "TOTK_LSTICK_DEADZONE"))
+        rows[n_rows - 1].fallback = "TOTK_STICK_DEADZONE";
+    numbers("TOTK_RSTICK_DEADZONE", UI_MENU_RSTICK_DEADZONE, UI_MENU_STICK_DEADZONE_DESC, 0, 38, 2, "%.0f %%", NULL, 0);
+    if (n_rows && rows[n_rows - 1].key && !strcmp(rows[n_rows - 1].key, "TOTK_RSTICK_DEADZONE"))
+        rows[n_rows - 1].fallback = "TOTK_STICK_DEADZONE";
+    NUMS("TOTK_STICK_SENS", UI_MENU_STICK_SENS, UI_MENU_STICK_SENS_DESC, "%.2f", 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2,
+         2.5, 3);
+
+    // Advanced (tab_advanced): thread counts, file paths and the buttons left out
+    g_cur_page = PAGE_ADVANCED;
+    separator();   // scheduling
+    static const UiTextId preempt[] = {UI_MENU_PREEMPT_OFF, UI_MENU_PREEMPT_ON, UI_MENU_PREEMPT_INHERIT};
+    meta_choice("TOTK_ASYNC_PREEMPT", UI_MENU_ASYNC_PREEMPT, UI_MENU_ASYNC_PREEMPT_DESC, preempt, 3);
+    toggle("TOTK_HOST_CHECKPOINT", UI_MENU_HOST_CHECKPOINT, UI_MENU_HOST_CHECKPOINT_DESC);
+    toggle("TOTK_SYNC_AHEAD", UI_MENU_SYNC_AHEAD, UI_MENU_SYNC_AHEAD_DESC);
+    toggle("TOTK_REPLAY_ASYNC", UI_MENU_REPLAY_ASYNC, UI_MENU_REPLAY_ASYNC_DESC);
+    toggle("TOTK_TIMER_1MS", UI_MENU_TIMER_1MS, UI_MENU_TIMER_1MS_DESC);
+    separator();   // shaders
+    static const UiTextId wait[] = {UI_MENU_PIPE_WAIT_DEFAULT, UI_MENU_PIPE_WAIT_DRAW};
+    meta_choice("TOTK_PIPE_WAIT", UI_MENU_PIPE_WAIT, UI_MENU_PIPE_WAIT_DESC, wait, 2);
+    static const UiTextId skip[] = {UI_MENU_PIPE_SKIP_STRICT, UI_MENU_PIPE_SKIP_ANY, UI_MENU_PIPE_SKIP_FULLSCREEN};
+    meta_choice("TOTK_PIPE_SKIP", UI_MENU_PIPE_SKIP, UI_MENU_PIPE_SKIP_DESC, skip, 3);
+    toggle("TOTK_LIB_PREBUILD", UI_MENU_LIB_PREBUILD, UI_MENU_LIB_PREBUILD_DESC);
+    toggle("TOTK_PIPE_PREBUILD", UI_MENU_PIPE_PREBUILD, UI_MENU_PIPE_PREBUILD_DESC);
+    toggle("TOTK_GPL", UI_MENU_GPL, UI_MENU_GPL_DESC);
+    separator();   // textures and memory
+    static const UiTextId astc[] = {UI_MENU_ASTC_AUTO, UI_MENU_ASTC_GPU, UI_MENU_ASTC_NATIVE, UI_MENU_ASTC_CPU};
+    meta_choice("TOTK_ASTC", UI_MENU_ASTC, UI_MENU_ASTC_DESC, astc, 4);
+    static const UiTextId mem[] = {UI_MENU_MEMORY_AUTO, UI_MENU_MEMORY_IMPORT, UI_MENU_MEMORY_MIRROR,
+                                   UI_MENU_MEMORY_VERIFY};
+    meta_choice("TOTK_MEMORY", UI_MENU_MEMORY, UI_MENU_MEMORY_DESC, mem, 4);
+    toggle("TOTK_TEX_ALIAS", UI_MENU_TEX_ALIAS, UI_MENU_TEX_ALIAS_DESC);
+    numbers("TOTK_TEX_VRAM_PRESSURE", UI_MENU_TEX_VRAM_PRESSURE, UI_MENU_TEX_VRAM_PRESSURE_DESC, 50, 100, 5, "%.0f %%",
+            NULL, 0);
+    {
+        static const char *const v[] = {"", "0", "1"};   // unset (automatic), off, on
+        static const UiTextId id[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};
+        list_choice("TOTK_ASTC_BC", UI_MENU_ASTC_BC, UI_MENU_ASTC_BC_DESC, 3, v, id, NULL);
+    }
+    separator();   // render fixes
+    toggle("TOTK_LOD_GUARD", UI_MENU_LOD_GUARD, UI_MENU_LOD_GUARD_DESC);
+    toggle("TOTK_FIX_C0", UI_MENU_FIX_C0, UI_MENU_FIX_C0_DESC);
+    toggle("TOTK_FIX_ZERO", UI_MENU_FIX_ZERO, UI_MENU_FIX_ZERO_DESC);
+    toggle("TOTK_BIND_SKIP", UI_MENU_BIND_SKIP, UI_MENU_BIND_SKIP_DESC);
+    toggle("TOTK_SHADER_MEMO", UI_MENU_SHADER_MEMO, UI_MENU_SHADER_MEMO_DESC);
+    toggle("TOTK_PIPE_MEMO", UI_MENU_PIPE_MEMO, UI_MENU_PIPE_MEMO_DESC);
+    toggle("TOTK_TEX_MEMO", UI_MENU_TEX_MEMO, UI_MENU_TEX_MEMO_DESC);
+    toggle("TOTK_DESC_TEMPLATE", UI_MENU_DESC_TEMPLATE, UI_MENU_DESC_TEMPLATE_DESC);
+    toggle("TOTK_PUSH_SKIP", UI_MENU_PUSH_SKIP, UI_MENU_PUSH_SKIP_DESC);
+    NUMS("TOTK_SPLIT_DRAWS", UI_MENU_SPLIT_DRAWS, UI_MENU_SPLIT_DRAWS_DESC, "%.0f", 0, 8, 16, 32, 64, 128, 256, 512, 1000);
+    separator();   // Vulkan
+    toggle("TOTK_VK_VALIDATION", UI_MENU_VK_VALIDATION, UI_MENU_VK_VALIDATION_DESC);
+    {
+        static const char *const v[] = {"", "0", "1"};
+        static const UiTextId id[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};
+        list_choice("TOTK_VK_DYN_VERTEX", UI_MENU_VK_DYN_VERTEX, UI_MENU_VK_DYN_VERTEX_DESC, 3, v, id, NULL);
+        list_choice("TOTK_VK_DYN_A2C", UI_MENU_VK_DYN_A2C, UI_MENU_VK_DYN_A2C_DESC, 3, v, id, NULL);
+    }
+    toggle("TOTK_VK_SUBGROUP_PIN", UI_MENU_VK_SUBGROUP_PIN, UI_MENU_VK_SUBGROUP_PIN_DESC);
+    separator();   // diagnostics
+    toggle("TOTK_FLIGHT", UI_MENU_FLIGHT, UI_MENU_FLIGHT_DESC);
+    {
+        static const char *const v[] = {"", "0", "1"};
+        static const UiTextId id[] = {UI_MENU_AUTO, UI_MENU_OFF, UI_MENU_ON};
+        list_choice("TOTK_PASS_CRUMBS", UI_MENU_PASS_CRUMBS, UI_MENU_PASS_CRUMBS_DESC, 3, v, id, NULL);
+    }
+
+    // Mods: one switch per mod in the Mods tab's order (the order itself stays in the F1 menu)
+    g_cur_page = PAGE_MODS;
+    separator();
+    for (int i = 0; i < mods_count(); i++) {
+        const ModInfo *m = mods_at(i);
+        if (!m) continue;
+        Row *r = add_own(ROW_TOGGLE, NULL, m->name, "Turns this mod on or off. It takes effect at the next start.",
+                         NULL);
+        r->get = mod_get, r->set = mod_set, r->arg = i;
+    }
+
+    // Cheats: one switch per cheat the build carries
+    g_cur_page = PAGE_CHEATS;
+    separator();
+    for (int i = 0; i < cheats_count(); i++) {
+        const CheatInfo *ch = cheats_info(i);
+        if (!ch || (ch->note && *ch->note)) continue;   // one the port cannot run
+        Row *r = add_own(ROW_TOGGLE, NULL, ch->name, NULL, NULL);
+        snprintf(r->desc_buf, sizeof r->desc_buf, "A cheat of the mod %s. It switches at once.", ch->mod ? ch->mod : "");
+        r->desc_s = r->desc_buf;
+        r->get = cheat_get, r->set = cheat_set, r->arg = i;
+    }
+    g_cur_page = 0;
+}
 static Row *row_of_key(uint32_t key) {
     if (key < KEY_BASE || key >= KEY_BASE + (uint32_t)n_rows) return NULL;
     return &rows[key - KEY_BASE];
@@ -204,6 +430,10 @@ static const char *value_of(const Row *r) {
 }
 
 static int choice_now(const Row *r) {
+    if (r->get) {
+        int v = r->get(r);
+        return v >= 0 && v < r->n ? v : 0;
+    }
     const char *v = value_of(r);
     for (int i = 0; i < r->n; i++)
         if (!strcmp(v, r->vals[i])) return i;
@@ -218,6 +448,11 @@ static int choice_now(const Row *r) {
         if (e < bd) bd = e, best = i;
     }
     return best;
+}
+
+static int toggle_now(const Row *r) {
+    if (r->get) return r->get(r);
+    return r->def ? strcmp(value_of(r), "0") != 0 : cfg_bool(r->key) != 0;
 }
 
 // As the F1 menu writes a setting (ui/option_rows.cpp apply, ui/menu.cpp rows_color): "" unsets the key; a colour
@@ -241,6 +476,16 @@ static void apply(const Row *r, const char *value) {
         cfg_set("TOTK_COLOR_PRESET", "custom");
     }
     if (!cfg_save()) rt_log("game menu: could not write totk.ini; %s=%s holds for this session", r->key, value);
+}
+
+static void choice_set(const Row *r, int i) {
+    if (r->set) r->set(r, i);
+    else if (r->key && i >= 0 && i < r->n) apply(r, r->vals[i]);
+}
+
+static void toggle_set(const Row *r, int on) {
+    if (r->set) r->set(r, on);
+    else if (r->key) apply(r, on ? "1" : "0");
 }
 
 // The game's description box does not wrap: its texts carry their line breaks. WRAP_COLS characters fill a line of
@@ -280,14 +525,14 @@ static int wrap(char *out, size_t cap, const char *text, int max_lines) {
 
 // The description: the catalog's, then a note for a setting an environment variable fixes or one read at start
 static const char *desc_of(const Row *r, char *buf, size_t n) {
-    const CfgMeta *m = r->def ? NULL : cfg_meta(r->key);
-    const char *note = cfg_from_env(r->key) ? menu_text(UI_MENU_SET_BY_ENV)
-                       : r->def || (m && !m->live) ? menu_text(UI_MENU_AFTER_RESTART)
-                                                   : NULL;
+    const CfgMeta *m = r->def || !r->key ? NULL : cfg_meta(r->key);
+    const char *note = r->key && cfg_from_env(r->key) ? menu_text(UI_MENU_SET_BY_ENV)
+                       : r->def || (m && !m->live)  ? menu_text(UI_MENU_AFTER_RESTART)
+                                                    : NULL;
     buf[0] = 0;
     char note_buf[256] = "";
     int note_lines = note ? wrap(note_buf, sizeof note_buf, note, 2) : 0;
-    wrap(buf, n, r->desc_s ? r->desc_s : menu_text(r->desc), WRAP_LINES - note_lines);
+    wrap(buf, n, r->desc_s ? r->desc_s : r->desc ? menu_text(r->desc) : "", WRAP_LINES - note_lines);
     if (note_lines && strlen(buf) + strlen(note_buf) + 2 < n) strcat(strcat(buf, "\n"), note_buf);
     return buf;
 }

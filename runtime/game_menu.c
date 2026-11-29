@@ -27,10 +27,12 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "cheats.h"
 #include "cpu.h"
 #include "dispatch.h"
 #include "host.h"
 #include "layout.h"
+#include "mods.h"
 #include "platform/platform.h"
 #include "ui_text.h"
 #if __has_include("patches.h")
@@ -57,7 +59,7 @@
 #define HOST_SET_ENUM (RT_PATCH_PAGE + 0xe50)
 
 #define ITEM_SIZE 0x28
-#define TYPE_BASE 20               // the port's OptionType values: past the game's 17, below 100 (the texts are "10%02d")
+#define TYPE_BASE 20               // the port's OptionType values: past the game's 17 (port_text reads up to 999)
 #define KEY_BASE 0x50430000u       // the port's GameData keys ("PC"): no hash the game's data uses
 #define MAX_CHOICES N_CHOICE_NAMES // a selection's choice is a ChoiceType value: distinct names up to 20
 
@@ -68,55 +70,83 @@ static void wr64(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8); 
 
 #include "game_menu_rows.h"
 
-// ---- the list: the game's items, then the port's
-static uint64_t g_items;   // the merged array once made
+// ---- the list: the game's items, then a separator, the page row and the rows of the page it names
+// The game's own list stays where the game keeps it (g_game_items, g_game_n); the merged copy (g_items) is made once,
+// big enough for every page, and rewritten when the options screen is built (the builder's count call), so a page picked
+// in the page row shows the next time the screen opens. The screen's other count calls see the list as it was built.
+#define SITE_BUILDER G(0x218bba4ull)   // the builder's call of the list count (recomp/patches-v143.txt, gamemenu)
+static uint64_t g_items, g_game_items;
+static uint32_t g_game_n, *g_choices;
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 
-static void extend(uint64_t list) {
-    if (!list || (g_items && rd64(list + 8) == g_items)) return;
+static void put_item(uint8_t *it, int r, uint32_t index) {
+    const Row *row = &rows[r];
+    // a separator's OptionType is None (-1), as the game's are; +8 numbers the items in list order
+    wr32((uint64_t)(uintptr_t)it + 0x00, row->kind == ROW_SEPARATOR ? 0xffffffffu : (uint32_t)(TYPE_BASE + r));
+    wr32((uint64_t)(uintptr_t)it + 0x04, (uint32_t)row->kind);
+    wr32((uint64_t)(uintptr_t)it + 0x08, index);
+    wr32((uint64_t)(uintptr_t)it + 0x0c, 0);
+    wr32((uint64_t)(uintptr_t)it + 0x10, row->kind == ROW_CHOICE ? (uint32_t)row->n : 0);
+    wr32((uint64_t)(uintptr_t)it + 0x14, 0);
+    wr64((uint64_t)(uintptr_t)it + 0x18, row->kind == ROW_CHOICE ? (uint64_t)(uintptr_t)g_choices : 0);
+    wr32((uint64_t)(uintptr_t)it + 0x20, row->kind == ROW_SEPARATOR ? 0 : KEY_BASE + (uint32_t)r);
+    wr32((uint64_t)(uintptr_t)it + 0x24, 0);
+}
+
+static void extend(uint64_t list, int building) {
+    if (!list) return;
     plat_mutex_lock(&g_lock);
-    if (!g_items || rd64(list + 8) != g_items) {
-        if (!n_rows) rows_init();
-        uint32_t n = rd32(list);
-        uint64_t old = rd64(list + 8);
+    uint64_t now = rd64(list + 8);
+    if (now != g_items || !g_items) {   // the game's own list (first use, or the game loaded it again)
+        g_game_items = now;
+        g_game_n = rd32(list);
         static int logged;
         if (!logged++) {
-            rt_log("game menu: the options list has %u items at %#llx", n, (unsigned long long)old);
-            for (uint32_t i = 0; i < n && i < 32; i++) {
-                const uint32_t *w = (const uint32_t *)(uintptr_t)(old + (uint64_t)i * ITEM_SIZE);
+            rt_log("game menu: the options list has %u items at %#llx", g_game_n, (unsigned long long)now);
+            for (uint32_t i = 0; i < g_game_n && i < 32; i++) {
+                const uint32_t *w = (const uint32_t *)(uintptr_t)(now + (uint64_t)i * ITEM_SIZE);
                 rt_log("game menu:  item %2u: type %u button %u +8 %#x +c %#x choices %u +20 %#x +24 %#x", i, w[0], w[1],
                        w[2], w[3], w[4], w[8], w[9]);
             }
         }
-        uint8_t *items = mem_kernel_alloc((uint64_t)(n + n_rows) * ITEM_SIZE, 16);
-        uint32_t *choices = mem_kernel_alloc(MAX_CHOICES * 4, 16);
-        if (!items || !choices) {
-            plat_mutex_unlock(&g_lock);
-            rt_log("game menu: no memory for the options list");
-            return;
+        if (!n_rows) rows_init();
+        static uint32_t cap;
+        if (g_items && cap < g_game_n + (uint32_t)n_rows) g_items = 0;   // (never: the game's list does not grow)
+        if (!g_items) {
+            cap = g_game_n + (uint32_t)n_rows;
+            g_items = (uint64_t)(uintptr_t)mem_kernel_alloc((uint64_t)cap * ITEM_SIZE, 16);
+            g_choices = mem_kernel_alloc(MAX_CHOICES * 4, 16);
+            if (!g_items || !g_choices) {
+                g_items = 0;
+                plat_mutex_unlock(&g_lock);
+                rt_log("game menu: no memory for the options list");
+                return;
+            }
+            for (int i = 0; i < MAX_CHOICES; i++) g_choices[i] = (uint32_t)i;
         }
-        for (int i = 0; i < MAX_CHOICES; i++) choices[i] = (uint32_t)i;
-        memcpy(items, (const void *)(uintptr_t)old, (size_t)n * ITEM_SIZE);
-        for (int i = 0; i < n_rows; i++) {
-            uint8_t *it = items + (size_t)(n + i) * ITEM_SIZE;
-            // a separator's OptionType is None (-1), as the game's are; +8 numbers the items in list order
-            wr32((uint64_t)(uintptr_t)it + 0x00, rows[i].kind == ROW_SEPARATOR ? 0xffffffffu : (uint32_t)(TYPE_BASE + i));
-            wr32((uint64_t)(uintptr_t)it + 0x04, (uint32_t)rows[i].kind);
-            wr32((uint64_t)(uintptr_t)it + 0x08, n + (uint32_t)i);
-            wr32((uint64_t)(uintptr_t)it + 0x10, rows[i].kind == ROW_CHOICE ? (uint32_t)rows[i].n : 0);
-            wr64((uint64_t)(uintptr_t)it + 0x18, rows[i].kind == ROW_CHOICE ? (uint64_t)(uintptr_t)choices : 0);
-            wr32((uint64_t)(uintptr_t)it + 0x20, rows[i].kind == ROW_SEPARATOR ? 0 : KEY_BASE + (uint32_t)i);
-        }
-        g_items = (uint64_t)(uintptr_t)items;
+        building = 1;
+    }
+    if (building) {
+        if (g_page_next != g_page) g_page = g_page_next;
+        uint8_t *items = (uint8_t *)(uintptr_t)g_items;
+        memcpy(items, (const void *)(uintptr_t)g_game_items, (size_t)g_game_n * ITEM_SIZE);
+        uint32_t k = g_game_n;
+        for (int r = 0; r < n_rows; r++)
+            if (rows[r].page < 0 || rows[r].page == g_page) put_item(items + (size_t)k * ITEM_SIZE, r, k), k++;
         wr64(list + 8, g_items);
-        wr32(list, n + (uint32_t)n_rows);
-        rt_log("game menu: %d rows of the port's settings after the game's %u", n_rows, n);
+        wr32(list, k);
+        static int last_page = -2;
+        if (last_page != g_page) {
+            rt_log("game menu: page %d, %u rows of the port's settings after the game's %u", g_page, k - g_game_n,
+                   g_game_n);
+            last_page = g_page;
+        }
     }
     plat_mutex_unlock(&g_lock);
 }
 
 static void host_list(Cpu *c) {
-    extend(c->x[0]);
+    extend(c->x[0], c->x[30] - 4 == SITE_BUILDER);
     c->x[0] = rt_call(c, G_LIST_COUNT, 1, c->x[0]);
 }
 
@@ -127,7 +157,7 @@ typedef struct {
     uint64_t text;
     uint32_t len;
 } Text;
-static Text texts[512];
+static Text texts[4096];
 static int n_texts;
 
 static uint32_t fnv(const char *s) {
@@ -180,20 +210,23 @@ static const Text *text_for(const char *label, const char *s) {
     return t && t->text ? t : NULL;
 }
 
-// The text of one of the port's labels, NULL for the game's own
+// The text of one of the port's labels, NULL for the game's own. The game names a row's texts by its OptionType t:
+// "10%02d" the label, "10%02d_%02d" a choice, "%04d" the description; the port's types run past 99, so a label is "10"
+// and two or three digits, and a description four digits that start with 0.
 static const char *port_text(const char *label, char *buf, size_t n) {
     int a = -1, b = -1;
     char tail;
-    if (strlen(label) == 4 && sscanf(label, "10%2d%c", &a, &tail) == 1) {        // "10NN": a row's label
+    size_t len = strlen(label);
+    if (len >= 4 && len <= 5 && !strncmp(label, "10", 2) && sscanf(label + 2, "%3d%c", &a, &tail) == 1) {
         const Row *r = row_of_type(a);
         return r ? (r->label_s ? r->label_s : menu_text(r->label)) : NULL;
     }
-    if (sscanf(label, "10%2d_%2d%c", &a, &b, &tail) == 2) {                       // "10NN_MM": a choice
+    if (!strncmp(label, "10", 2) && sscanf(label + 2, "%3d_%2d%c", &a, &b, &tail) == 2) {
         const Row *r = row_of_type(a);
         if (!r || b < 0 || b >= r->n) return NULL;
         return r->names[b] ? menu_text(r->names[b]) : r->lit[b];
     }
-    if (strlen(label) == 4 && sscanf(label, "%4d%c", &a, &tail) == 1) {          // "NNNN": the description
+    if (len == 4 && label[0] == '0' && sscanf(label, "%4d%c", &a, &tail) == 1) {
         const Row *r = row_of_type(a);
         return r ? desc_of(r, buf, n) : NULL;
     }
@@ -227,7 +260,7 @@ static void host_get_bool(Cpu *c) {   // (mgr, bool *out, ctx, key)
         c->x[0] = rt_call(c, G_GET_BOOL, 4, c->x[0], c->x[1], c->x[2], c->x[3]);
         return;
     }
-    *(uint8_t *)(uintptr_t)c->x[1] = (uint8_t)(cfg_bool(r->key) != 0);
+    *(uint8_t *)(uintptr_t)c->x[1] = (uint8_t)(toggle_now(r) != 0);
     c->x[0] = 1;
 }
 
@@ -237,7 +270,7 @@ static void host_set_bool(Cpu *c) {   // (mgr, value, ctx, key)
         c->x[0] = rt_call(c, G_SET_BOOL, 4, c->x[0], c->x[1], c->x[2], c->x[3]);
         return;
     }
-    apply(r, (c->x[1] & 0xff) ? "1" : "0");
+    toggle_set(r, (c->x[1] & 0xff) != 0);
     c->x[0] = 1;
 }
 
@@ -271,7 +304,7 @@ static void host_set_enum(Cpu *c) {   // (mgr, hash, ctx, key)
     uint32_t want = (uint32_t)c->x[1];
     hashes(c);
     for (int i = 0; i < r->n; i++)
-        if (g_hash[i] == want) apply(r, r->vals[i]);
+        if (g_hash[i] == want) choice_set(r, i);
     c->x[0] = 1;
 }
 
