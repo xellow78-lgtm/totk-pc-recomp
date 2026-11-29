@@ -1071,6 +1071,220 @@ static void camera_overlay(void) {
     if (ok && serve_generated(CAMPACK, base, out, out_n, "camera", "camera speed", keeps)) cam_pack_served();
 }
 
+// ---- draw distance
+// TOTK_DRAW_DISTANCE (percent, 100 to 200, read at start) multiplies how far from the camera the game draws and loads
+// its actors. Each actor's row of RSDB/ActorInfo.Product.<version>.rstbl.byml.zs carries DisplayRadius (drawn within
+// it) and LoadRadius (loaded within it), in metres: a Bokoblin 150 and 250, a deer 80 and 180, a Lynel 300 and 400.
+// romfs.c serves a copy of the table with both radii multiplied for the rows of enemies, animals, NPCs, objects and
+// map pieces that pop in, so they appear further away instead of a short way in front of the player. Far actors
+// (IsFarActor, the distant stand-ins) and rows with a radius of 5000 m or more (the ones the game draws everywhere)
+// keep theirs, and so do MapStatic and MapMerged rows above 250 m, the terrain pieces already drawn far.
+//
+// The table is a BYML: the root is an array of hashes, one per actor, whose floats are stored in the hash itself, so the
+// multiplied values take the bytes of the old ones and no offset moves. It is compressed with the dictionary zs.zsdic
+// of Pack/ZsDic.pack.zs (a SARC compressed without one), like the camera pack (camera_speed.c).
+#define DD_MAX_RAW (64u << 20)
+
+static int dd_wanted(void) {
+    const char *v = cfg_get("TOTK_DRAW_DISTANCE");
+    int k = v && *v ? atoi(v) : 100;
+    return k < 100 ? 100 : k > 200 ? 200 : k;
+}
+
+static int dd_u32(const uint8_t *p, size_t n, size_t off, uint32_t *v) {
+    if (off > n || n - off < 4) return 0;
+    memcpy(v, p + off, 4);
+    return 1;
+}
+
+// SARC member `name` of the archive p[0..n): its start and size; 0 when it is not there.
+static int dd_sarc_member(const uint8_t *p, size_t n, const char *name, size_t *at, size_t *size) {
+    uint32_t data;
+    uint16_t head, count, bom;
+    if (n < 0x14 || memcmp(p, "SARC", 4)) return 0;
+    memcpy(&head, p + 4, 2);
+    memcpy(&bom, p + 6, 2);
+    if (bom != 0xfeff || !dd_u32(p, n, 12, &data) || head + 12u > n || memcmp(p + head, "SFAT", 4)) return 0;
+    memcpy(&count, p + head + 6, 2);
+    size_t names = head + 12 + (size_t)count * 16;
+    if (names + 8 > n || memcmp(p + names, "SFNT", 4)) return 0;
+    names += 8;
+    for (unsigned i = 0; i < count; i++) {
+        uint32_t attr, lo, hi;
+        size_t e = head + 12 + (size_t)i * 16;
+        if (!dd_u32(p, n, e + 4, &attr) || !dd_u32(p, n, e + 8, &lo) || !dd_u32(p, n, e + 12, &hi)) return 0;
+        size_t s = names + (size_t)(attr & 0xffffff) * 4, len = strlen(name);
+        if (!(attr >> 24) || s + len + 1 > n || memcmp(p + s, name, len + 1)) continue;
+        if (lo > hi || data + (size_t)hi > n) return 0;
+        *at = data + lo;
+        *size = hi - lo;
+        return 1;
+    }
+    return 0;
+}
+
+// Index of `want` in the BYML string table (0xC2 node) at off, -1 when it is not there.
+static int64_t dd_str_index(const uint8_t *p, size_t n, uint32_t off, const char *want) {
+    uint32_t head, at;
+    if (!off || !dd_u32(p, n, off, &head) || (head & 0xff) != 0xc2) return -1;
+    size_t len = strlen(want);
+    for (uint32_t i = 0; i < head >> 8; i++) {
+        if (!dd_u32(p, n, off + 4 + 4 * (size_t)i, &at) || (size_t)off + at + len + 1 > n) return -1;
+        if (!memcmp(p + off + at, want, len + 1)) return i;
+    }
+    return -1;
+}
+
+typedef struct { int rows, scaled, far, wide, other; } DdCount;
+
+// The actor categories whose radii grow: the ones that pop in near the player.
+static const char *const DD_CATEGORIES[] = {
+    "Enemy", "Animal", "NPC", "EventNPC", "ObjectGeneral", "ObjectGeneralActive", "ObjectPouchContent",
+    "ObjectStatic", "ObjectImmortal", "CapturableActor", "MapActive", "MapActiveNearOnly", "MapStatic", "MapMerged",
+};
+#define DD_NCAT (sizeof DD_CATEGORIES / sizeof *DD_CATEGORIES)
+
+// Multiplies DisplayRadius and LoadRadius of the table p[0..n) by k / 100 in place (see above); 0 when the file is not
+// the table this expects.
+static int dd_scale_table(uint8_t *p, size_t n, int k, DdCount *c) {
+    uint32_t keys, strs, root, head;
+    if (n < 16 || memcmp(p, "YB", 2) || !dd_u32(p, n, 4, &keys) || !dd_u32(p, n, 8, &strs) ||
+        !dd_u32(p, n, 12, &root) || !dd_u32(p, n, root, &head) || (head & 0xff) != 0xc0)
+        return 0;
+    int64_t k_disp = dd_str_index(p, n, keys, "DisplayRadius"), k_load = dd_str_index(p, n, keys, "LoadRadius");
+    int64_t k_cat = dd_str_index(p, n, keys, "Category"), k_far = dd_str_index(p, n, keys, "IsFarActor");
+    if (k_disp < 0 || k_load < 0 || k_cat < 0) return 0;
+    int64_t cat[DD_NCAT];
+    int64_t map_static = dd_str_index(p, n, strs, "MapStatic"), map_merged = dd_str_index(p, n, strs, "MapMerged");
+    for (size_t i = 0; i < DD_NCAT; i++) cat[i] = dd_str_index(p, n, strs, DD_CATEGORIES[i]);
+    uint32_t count = head >> 8;
+    size_t vals = root + 4 + (((size_t)count + 3) & ~(size_t)3);
+    float f = (float)k / 100.0f;
+    for (uint32_t r = 0; r < count; r++) {
+        uint32_t row, rh;
+        if (p[root + 4 + r] != 0xc1) continue;
+        if (!dd_u32(p, n, vals + 4 * (size_t)r, &row) || !dd_u32(p, n, row, &rh) || (rh & 0xff) != 0xc1) return 0;
+        c->rows++;
+        size_t disp = 0, load = 0;
+        int64_t category = -1;
+        int far = 0;
+        for (uint32_t i = 0; i < rh >> 8; i++) {
+            uint32_t e, v;
+            if (!dd_u32(p, n, row + 4 + 8 * (size_t)i, &e) || !dd_u32(p, n, row + 8 + 8 * (size_t)i, &v)) return 0;
+            int64_t key = e & 0xffffff;
+            unsigned type = e >> 24;
+            if (key == k_disp && type == 0xd2) disp = row + 8 + 8 * (size_t)i;
+            else if (key == k_load && type == 0xd2) load = row + 8 + 8 * (size_t)i;
+            else if (key == k_cat && type == 0xa0) category = v;
+            else if (key == k_far && type == 0xd0) far = v != 0;
+        }
+        if (!disp && !load) continue;
+        int grows = 0;
+        for (size_t i = 0; i < DD_NCAT; i++) grows |= category >= 0 && category == cat[i];
+        if (!grows) {
+            c->other++;
+            continue;
+        }
+        if (far) {
+            c->far++;
+            continue;
+        }
+        float d = 0, l = 0;
+        if (disp) memcpy(&d, p + disp, 4);
+        if (load) memcpy(&l, p + load, 4);
+        if (d >= 5000 || l >= 5000 || ((category == map_static || category == map_merged) && d > 250)) {
+            c->wide++;
+            continue;
+        }
+        if (disp) d *= f, memcpy(p + disp, &d, 4);
+        if (load) l *= f, memcpy(p + load, &l, 4);
+        c->scaled++;
+    }
+    return 1;
+}
+
+// The table `in` (compressed with zs.zsdic of the ZsDic pack `zsdic`) with its radii multiplied: *out malloc'd.
+static int dd_build(const char *rel, const void *in, size_t n, const void *zsdic, size_t zsdic_n, void **out,
+                    size_t *out_n) {
+    int k = dd_wanted(), ok = 0;
+    uint8_t *dics = NULL, *raw = NULL;
+    ZSTD_DDict *dd = NULL;
+    ZSTD_CDict *cd = NULL;
+    void *z = NULL;
+    size_t dic_at = 0, dic_n = 0;
+    unsigned long long dn = ZSTD_getFrameContentSize(zsdic, zsdic_n);
+    if (dn == ZSTD_CONTENTSIZE_UNKNOWN || dn == ZSTD_CONTENTSIZE_ERROR || dn > DD_MAX_RAW ||
+        !(dics = malloc((size_t)dn)) || ZSTD_decompress(dics, (size_t)dn, zsdic, zsdic_n) != dn ||
+        !dd_sarc_member(dics, (size_t)dn, "zs.zsdic", &dic_at, &dic_n)) {
+        rt_log("draw distance: no zs.zsdic in Pack/ZsDic.pack.zs; actors keep the game's distances");
+        goto done;
+    }
+    unsigned long long rn = ZSTD_getFrameContentSize(in, n);
+    unsigned id = ZSTD_getDictID_fromFrame(in, n);
+    dd = ZSTD_createDDict(dics + dic_at, dic_n);
+    if (!dd || id != ZSTD_getDictID_fromDDict(dd) || rn == ZSTD_CONTENTSIZE_UNKNOWN || rn == ZSTD_CONTENTSIZE_ERROR ||
+        rn > DD_MAX_RAW || !(raw = malloc((size_t)rn))) {
+        rt_log("draw distance: %s is not a zs.zsdic frame with a size; actors keep the game's distances", rel);
+        goto done;
+    }
+    ZSTD_DCtx *dctx = ZSTD_createDCtx();
+    size_t got = dctx ? ZSTD_decompress_usingDDict(dctx, raw, (size_t)rn, in, n, dd) : 0;
+    ZSTD_freeDCtx(dctx);
+    DdCount c = {0};
+    if (ZSTD_isError(got) || got != rn || !dd_scale_table(raw, (size_t)rn, k, &c) || !c.scaled) {
+        rt_log("draw distance: %s is not the actor table this expects; actors keep the game's distances", rel);
+        goto done;
+    }
+    cd = ZSTD_createCDict(dics + dic_at, dic_n, 9);
+    size_t cap = ZSTD_compressBound((size_t)rn), zn = 0;
+    ZSTD_CCtx *cctx = cd ? ZSTD_createCCtx() : NULL;
+    if (cctx && (z = malloc(cap))) zn = ZSTD_compress_usingCDict(cctx, z, cap, raw, (size_t)rn, cd);
+    ZSTD_freeCCtx(cctx);
+    if (!z || !zn || ZSTD_isError(zn)) goto done;
+    *out = z;
+    *out_n = zn;
+    z = NULL;
+    ok = 1;
+    rt_log("draw distance: %d%%: %d of %d actor rows drawn and loaded further; kept: %d far stand-ins, %d drawn far "
+           "already, %d of other kinds",
+           k, c.scaled, c.rows, c.far, c.wide, c.other);
+done:
+    free(z);
+    free(raw);
+    free(dics);
+    ZSTD_freeDDict(dd);
+    ZSTD_freeCDict(cd);
+    return ok;
+}
+
+// The actor table with the radii of TOTK_DRAW_DISTANCE. The base is an overlay that replaces it (a mod's table keeps its
+// rows), else the RomFS original; the dictionary is the RomFS's own.
+static void drawdist_overlay(void) {
+    if (dd_wanted() == 100) return;
+    static const char keeps[] = "actors keep the game's distances";
+    static const char *const names[] = {"RSDB/ActorInfo.Product.143.rstbl.byml.zs",
+                                        "RSDB/ActorInfo.Product.121.rstbl.byml.zs",
+                                        "RSDB/ActorInfo.Product.110.rstbl.byml.zs",
+                                        "RSDB/ActorInfo.Product.100.rstbl.byml.zs"};
+    const char *rel = NULL;
+    for (size_t i = 0; i < sizeof names / sizeof *names && !rel; i++) {
+        uint64_t at = lower(names[i]);
+        if (at < file_count && !strcmp(entry_name(entry(at)), names[i])) rel = names[i];
+    }
+    if (!rel) {
+        rt_log("draw distance: no RSDB/ActorInfo table in the RomFS; %s", keeps);
+        return;
+    }
+    Overlay *base, *dic_base;
+    size_t n, dn, out_n = 0;
+    void *in = read_served(rel, &base, &n, keeps), *out = NULL;
+    void *dic = in ? read_served("Pack/ZsDic.pack.zs", &dic_base, &dn, keeps) : NULL;
+    int ok = in && dic && dd_build(rel, in, n, dic, dn, &out, &out_n);
+    free(in);
+    free(dic);
+    if (ok) serve_generated(rel, base, out, out_n, "drawdist", "draw distance", keeps);
+}
+
 // The button prompts' folders (input_prompts_folder) and whether each had a manifest next to romfs-index.bin at start;
 // the one the settings asked for at start, the one overlay_init loaded (NULL: the game's own prompts) and why the first
 // did not load (ROMFS_PROMPTS_*). The menu compares them with the settings in effect (ui/menu.cpp prompts_note).
@@ -1303,6 +1517,7 @@ static void overlay_init(void) {
     lw_count_end(LW_FILES);
     heapdef_overlay();
     camera_overlay();
+    drawdist_overlay();
     added_init();
     if (noverlay) qsort(overlays, noverlay, sizeof *overlays, overlay_order);
     for (size_t k = 1; k < noverlay; k++)   // overlay_contest left one per file; the generated ones replace in place
