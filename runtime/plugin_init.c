@@ -641,6 +641,8 @@ static void check_writes(int plugin, int first_alias, char *why, size_t cap) {
 }
 #endif
 
+void mastercycle_attach(void);   // mastercycle.c: the BotW Abilities wheel page, once the plugins' inits ran
+
 int plugins_start(Cpu *c, const RtLoaded *sdk) {
 #if RT_PLUGIN_COUNT
     if (!play) return 0;
@@ -719,6 +721,7 @@ int plugins_start(Cpu *c, const RtLoaded *sdk) {
     rt_log("plugins: %d of %d plugins on in %llu ms (%d process-memory maps, %d kept)", on, nrun,
            (unsigned long long)(plat_now_ms() - t0), naliases, live);
     mem_plugin_writes = on > 0;   // before main's DT_INIT seals its RELRO (memory.c mem_set_permission)
+    if (on) mastercycle_attach();
     if (on && cfg_bool("TOTK_PLUGIN_TRACE")) trace_entries();
     return 1;
 #else
