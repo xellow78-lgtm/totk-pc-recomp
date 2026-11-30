@@ -30,7 +30,7 @@
 // above his feet, turned his way.
 //
 // This is stage 1 of the summon: one request per pick, no limit on bikes and no battery cost yet.
-// TOTK_MASTER_CYCLE=0: no wedge.
+// TOTK_MASTER_CYCLE=0: no wedge. TOTK_MASTER_CYCLE_ACTOR=<name>: the wedge summons that actor instead.
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -154,7 +154,7 @@ static void host_pick(Cpu *c) {
     uint64_t r = rt_call(c, MOD_MAIN_BASE + SPAWN_FN, 8, inst, holder, params, (uint64_t)0, (uint64_t)1, (uint64_t)0,
                          (uint64_t)0, (uint64_t)0);
     c->sp = sp0;
-    rt_log("mastercycle: summon %llu: MasterCycleZero at %.1f %.1f %.1f, accepted %u, result %u", (unsigned long long)n,
+    rt_log("mastercycle: summon %llu: %s at %.1f %.1f %.1f, accepted %u, result %u", (unsigned long long)n, blk->name,
            pos[0], pos[1], pos[2], (unsigned)(r & 0xff), *(uint32_t *)(f + 0x50));
 }
 
@@ -180,7 +180,10 @@ void mastercycle_attach(void) {
             return;
         }
         strcpy(blk->icon, "UI/Tex/Icon/Obj_AmiiboItem.bntx");   // the Master Cycle Zero mod's icon
-        strcpy(blk->name, "MasterCycleZero");
+        // TOTK_MASTER_CYCLE_ACTOR: another actor to summon instead (a test of the request with a game actor)
+        const char *actor = cfg_get("TOTK_MASTER_CYCLE_ACTOR");
+        if (!actor || !*actor || strlen(actor) >= sizeof blk->name) actor = "MasterCycleZero";
+        strcpy(blk->name, actor);
         const char *cap = "Master Cycle Zero";
         for (int k = 0; cap[k]; k++) blk->caption[k] = (uint8_t)cap[k];
         blk->provider[0] = 0;
