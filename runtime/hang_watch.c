@@ -1,8 +1,10 @@
 // Freeze reports: when no present comes for TOTK_HANG_SECONDS (default 6), the log gets every thread of the process with
 // its CPU time over one second (a spinning thread against a waiting one) and its host call stack, each frame named by
 // the lifted function it is in (f_<guest address> = main+0x...), so a freeze, which leaves no crash report, says where
-// each thread stands. A second report follows 30 s into the same freeze; at most three freezes are reported in a run.
-// TOTK_HANG_WATCH=0 turns it off.
+// each thread stands. A thread that is busy in the game's code also gets its guest registers and the two words each of
+// x19..x29 points at (a list walk's nodes, the object it works on). A second report follows 30 s into the same
+// freeze; at most three freezes are reported in a run. TOTK_HANG_WATCH=0 turns it off. It is an install-side file
+// (tools/build_game.py INSTALL_SIDE) so that an install with a prebuilt runtime library gets it too.
 //
 // Each thread is suspended alone, only for the copy of its context and the unwind of its stack into a buffer made
 // beforehand: nothing that allocates or takes the log's lock runs while another thread is stopped, as that thread may
@@ -69,8 +71,10 @@ typedef struct {
     DWORD tid;
     HANDLE h;
     uint64_t cpu0, cpu1;
-    int n;
+    int n, has_cpu;
     uintptr_t rip[HW_FRAMES];
+    uint64_t cpu[32];   // the guest registers x0-x30 and sp, from the Cpu the lifted code was running on
+    uint64_t at[11][2]; // the two words at x19..x29 where those are readable
     WCHAR name[64];
 } HwThread;
 static HwThread hw_t[HW_THREADS];
@@ -81,6 +85,32 @@ static uint64_t hw_cpu(HANDLE h) {
     return (((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime));
 }
 
+// A lifted function keeps its Cpu * in a callee-saved host register: the one that points at a Cpu whose sp is aligned,
+// whose thread object and TLS pointer are set and whose x30 is in the guest's code. The registers there are as the
+// lifted code last stored them: every call and SVC stores the ones it changed (recomp/regs.py).
+static void hw_find_cpu(HwThread *t, const CONTEXT *x) {
+    const DWORD64 cand[] = {x->Rbx, x->Rbp, x->Rsi, x->Rdi, x->R12, x->R13, x->R14, x->R15};
+    for (size_t i = 0; i < sizeof cand / sizeof *cand; i++) {
+        uint64_t p = cand[i];
+        if (!p || (p & 15) || IsBadReadPtr((void *)(uintptr_t)p, 336)) continue;
+        const uint64_t *w = (const uint64_t *)(uintptr_t)p;
+        uint64_t sp = w[32], lr = w[30], tls = w[35], thread = w[39];
+        if (!sp || (sp & 15) || !tls || !thread || !(lr >= 0x7000000000ull && lr < 0x7010000000ull)) continue;
+        memcpy(t->cpu, w, 31 * 8);
+        t->cpu[31] = sp;
+        for (int r = 19; r <= 29; r++) {
+            uint64_t v = w[r];
+            t->at[r - 19][0] = t->at[r - 19][1] = 0;
+            if (v && !(v & 7) && !IsBadReadPtr((void *)(uintptr_t)v, 16)) {
+                t->at[r - 19][0] = ((const uint64_t *)(uintptr_t)v)[0];
+                t->at[r - 19][1] = ((const uint64_t *)(uintptr_t)v)[1];
+            }
+        }
+        t->has_cpu = 1;
+        return;
+    }
+}
+
 // The thread's stack while it is stopped: RtlVirtualUnwind through every function with unwind data, a return address
 // popped for a leaf without it.
 static void hw_walk(HwThread *t) {
@@ -88,7 +118,9 @@ static void hw_walk(HwThread *t) {
     memset(&ctx, 0, sizeof ctx);
     ctx.ContextFlags = CONTEXT_FULL;
     t->n = 0;
+    t->has_cpu = 0;
     if (!GetThreadContext(t->h, &ctx)) return;
+    hw_find_cpu(t, &ctx);
     for (int i = 0; i < HW_FRAMES && ctx.Rip; i++) {
         t->rip[t->n++] = (uintptr_t)ctx.Rip;
         DWORD64 base = 0;
@@ -182,6 +214,19 @@ static void hw_report(int nth, double frozen_s) {
         for (int k = 0; k < show; k++) {
             hw_frame(t->rip[k], line, sizeof line);
             rt_log("hang:   %2d %s", k, line);
+        }
+        // a busy thread in the game's code: its guest registers, and what x19..x29 point at (list links, objects)
+        if (lifted && busy > 50 && t->has_cpu) {
+            for (int r = 0; r < 28; r += 4)
+                rt_log("hang:   x%-2d %016llx  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx", r,
+                       (unsigned long long)t->cpu[r], r + 1, (unsigned long long)t->cpu[r + 1], r + 2,
+                       (unsigned long long)t->cpu[r + 2], r + 3, (unsigned long long)t->cpu[r + 3]);
+            rt_log("hang:   x28 %016llx  x29 %016llx  x30 %016llx  sp  %016llx", (unsigned long long)t->cpu[28],
+                   (unsigned long long)t->cpu[29], (unsigned long long)t->cpu[30], (unsigned long long)t->cpu[31]);
+            for (int r = 19; r <= 29; r++)
+                if (t->at[r - 19][0] || t->at[r - 19][1])
+                    rt_log("hang:   [x%d] %016llx %016llx", r, (unsigned long long)t->at[r - 19][0],
+                           (unsigned long long)t->at[r - 19][1]);
         }
         CloseHandle(t->h);
     }
