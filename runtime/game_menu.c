@@ -332,7 +332,29 @@ static void show_page(Cpu *c) {
     if (g_screen) live_apply(c, g_screen, 1);
 }
 
-#define SITE_FOCUS G(0x218d120ull)   // the focus pass's call (main+0x218d0cc): the screen in x20
+#define SITE_FOCUS G(0x218d120ull)   // the focus pass's call (main+0x218d0cc): the screen in x20, the focused node in x19
+#define G_TOGGLE_NODE G(0x212c7acull)   // (toggle) -> its focus node, as the screen's passes compare them
+#define G_SELECT_NODE G(0x212c1d0ull)   // (selection) -> the same
+// Diagnostics of live paging: which slot the newly focused node belongs to, and the selection's state there.
+static void focus_log(Cpu *c, uint64_t s, uint64_t node) {
+    if (!s || s != g_screen) return;
+    uint32_t n = rd32(s + 0x1e0);
+    uint64_t tab = rd64(s + 0x1e8);
+    for (uint32_t i = 0; i < n && tab; i++) {
+        uint32_t kind = rd32(tab + 8ull * i), index = rd32(tab + 8ull * i + 4);
+        if (kind > 1) continue;
+        uint64_t o = slot_object(s, kind, index);
+        if (o && rt_call(c, kind ? G_SELECT_NODE : G_TOGGLE_NODE, 1, o) == node) {
+            if (kind == 1)
+                rt_log("game menu: focus on slot %u, selection %u: type %u choice %u item +8 %u key %#x", i, index,
+                       rd32(o + 0x48), rd32(o + 0x4c), rd32(o + 0x50), rd32(o + 0x54));
+            else
+                rt_log("game menu: focus on slot %u, toggle %u: type %d", i, index, (int)rd32(o + 0x2c));
+            return;
+        }
+    }
+    rt_log("game menu: focus on a node in no slot (%#llx), %u slots", (unsigned long long)node, n);
+}
 static void host_list(Cpu *c) {
     // rt_call leaves the caller-saved registers as the called function left them, so the list and the screen are
     // read before live_apply calls the screen's passes
@@ -342,6 +364,7 @@ static void host_list(Cpu *c) {
     if (site == SITE_BUILDER) g_fresh = live_mode();
     // the first count call of this screen after it placed its buttons (the layout pass set the scroll bar, +0x208)
     uint64_t s = site == SITE_SETUP || site == SITE_REBIND ? c->x[19] : site == SITE_FOCUS ? c->x[20] : 0;
+    if (site == SITE_FOCUS && live_mode()) focus_log(c, s, c->x[19]);
     if (g_fresh && !g_in_apply && s && s == g_screen && rd64(s + 0x208))
         live_apply(c, s, site == SITE_FOCUS);
     c->x[0] = rt_call(c, G_LIST_COUNT, 1, list);
@@ -505,12 +528,15 @@ static void host_set_enum(Cpu *c) {   // (mgr, hash, ctx, key)
     }
     uint32_t want = (uint32_t)c->x[1];
     hashes(c);
+    int found = -1;
     for (int i = 0; i < r->n; i++)
         if (g_hash[i] == want) {
+            found = i;
             choice_set(r, i);
             if (r->get == page_get && live_mode()) show_page(c);
             break;
         }
+    if (r->get == page_get) rt_log("game menu: the page row asks for choice %d (hash %#x), page %d", found, want, g_page);
     c->x[0] = 1;
 }
 
