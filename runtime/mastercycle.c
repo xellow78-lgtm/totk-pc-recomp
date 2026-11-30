@@ -194,6 +194,7 @@ void mastercycle_attach(void) {
                "(TOTK_MASTER_CYCLE=0: none)", m->name);
         return;
     }
+    rt_log("mastercycle: no BotW Abilities plugin of the build this code knows; no Master Cycle wedge");
 }
 
 __attribute__((constructor)) static void mastercycle_register(void) {
