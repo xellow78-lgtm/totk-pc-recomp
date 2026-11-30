@@ -755,7 +755,7 @@ def chunk_text(name, number, emitter, fns):
     if emitter.uses_picks:
         protos += 'extern uint8_t rt_patch_pick[];\n'
     vdef = '#define RT_VLOCALS 1\n' if emitter.v_locals else ''   # runtime/simd.h: the V-locals accessors
-    return (header(f'{name} chunk {number:04d}') + vdef + '#include "cpu.h"\n#include "simd.h"\n\n' + protos
+    return (header(f'{name} chunk at {fns[0][0]:#x}') + vdef + '#include "cpu.h"\n#include "simd.h"\n\n' + protos
             + '\n' + '\n\n'.join(body) + '\n')
 
 
@@ -894,13 +894,21 @@ def folded_text(name, ranges):
     return '\n'.join(lines) + '\n'
 
 
-def remove_stale(moddir, name, nchunks, errors):
-    """Delete chunks an earlier run wrote beyond this run's count, and temporary files an interrupted run left."""
-    pat = re.compile(re.escape(name) + r'_(\d{4})\.c')
+def chunk_file(name, fns):
+    """A chunk's file name, from its first function's address: a chunk whose functions did not change keeps its
+    name and its text when chunks before it split or merge, so Ninja does not compile it again. Named by number, one
+    chunk more near the start (a plugin's entries and orig copies) gave every later file its neighbour's text, and the
+    whole module compiled again, twice in a setup run with a mod plugin (the plugin service run's exe and the game's)."""
+    return f'{name}_{fns[0][0]:x}.c'
+
+
+def remove_stale(moddir, name, keep, errors):
+    """Delete the chunks of an earlier run that this run does not write (keep: this run's chunk file names), also the
+    numbered ones of builds before chunk_file, and temporary files an interrupted run left."""
+    pat = re.compile(re.escape(name) + r'_(\d{4}|[0-9a-f]{9,})\.c')
     removed = 0
     for p in moddir.iterdir():
-        m = pat.fullmatch(p.name)
-        if (m and int(m.group(1)) >= nchunks) or (p.name.startswith('.') and p.name.endswith('.tmp')):
+        if (pat.fullmatch(p.name) and p.name not in keep) or (p.name.startswith('.') and p.name.endswith('.tmp')):
             try:
                 _retry(p.unlink)
                 removed += 1
@@ -912,7 +920,7 @@ def remove_stale(moddir, name, nchunks, errors):
 # ------------------------------------------------------------------------------------------------ lift cache
 
 CACHE_FILE = 'lift_cache.json'
-CACHE_VERSION = 1   # raise when the cache's format or the meaning of its key changes
+CACHE_VERSION = 2   # raise when the cache's format or the meaning of its key changes
 # Per-chunk results the cache keeps beside the key: what the manifest, folded.txt and the reuse check need.
 CACHED = ('functions', 'bytes', 'stats', 'unsupported', 'folded', 'sha256', 'size', 'mtime_ns')
 
@@ -963,7 +971,7 @@ def code_copies(codes, starts):
 
 def chunk_key(mod_key, number, fns, patched, site_addrs, spins, spin_addrs, hook_addrs, picks=None, origs=None,
               codes=None):
-    """Key of one chunk: its module, number (in its header) and functions, and the patch sites (set index and
+    """Key of one chunk: its module, first address (number: in its header and file name, chunk_file) and functions, and the patch sites (set index and
     replacement words, @page resolved, so the patch page is in them), the pick index and values of its contested
     sites, spin waits and hooked functions inside its address range; hook_addrs None (FN_ENTER in every function) keys
     apart from an empty list. Every input of the chunk text that is not in generator_key or module_key must be added
@@ -1175,9 +1183,10 @@ def main():
         hook_addrs = None if hooks is None else sorted(hooks)
         for number, (i0, i1) in enumerate(chunks):
             fns = list(zip(abs_starts[i0:i1].tolist(), ends[i0:i1].tolist()))
-            key = chunk_key(mkey, number, fns, patched, site_addrs, spins, spin_addrs, hook_addrs, picks, origs,
+            # keyed by its first address, as its file is named and its header reads (chunk_file)
+            key = chunk_key(mkey, fns[0][0], fns, patched, site_addrs, spins, spin_addrs, hook_addrs, picks, origs,
                             codes)
-            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / f'{name}_{number:04d}.c'), fns, key)))
+            tasks.append((int(est[i0:i1].sum()), (name, number, str(moddir / chunk_file(name, fns)), fns, key)))
         paths[name] = (str(path), base)
         starts_abs[name] = abs_starts
         info[name] = {'base': base, 'lo': mod.lo, 'hi': mod.hi, 'emitted': abs_starts[:n].tolist(), 'extra': extra,
@@ -1248,7 +1257,7 @@ def main():
         table_written = write_if_changed(moddir / f'{name}_table.c', table_text(
             name, d['emitted'], {t: orig_name(f) for t, f in d['extra'].items()}))
         write_if_changed(moddir / 'folded.txt', folded_text(name, merge_ranges(folded[name])))
-        removed = remove_stale(moddir, name, d['chunks'], errors)
+        removed = remove_stale(moddir, name, {r['file'] for r in rs}, errors)
         manifest = {
             'module': name,
             'marker': GENERATED_MARKER,

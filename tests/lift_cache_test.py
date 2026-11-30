@@ -8,6 +8,7 @@ included. No game files.
 Run with .venv (lz4 and numpy, as recomp/): python tests/lift_cache_test.py
 """
 import json
+import re
 import os
 import shutil
 import stat
@@ -96,15 +97,21 @@ class LiftCache(unittest.TestCase):
         self.assertEqual(self.files(), self.files('fresh'))
         shutil.rmtree(self.d / 'fresh')
 
+    def chunk_names(self):
+        """The chunk files in address order (recomp/gen.py chunk_file names them by their first address)."""
+        names = [p.name for p in (self.d / 'gen' / 'main').iterdir() if re.fullmatch(r'main_[0-9a-f]{9,}\.c', p.name)]
+        return sorted(names, key=lambda n: int(n[5:-2], 16))
+
     def chunk(self, n):
-        return self.d / 'gen' / 'main' / f'main_{n:04d}.c'
+        return self.d / 'gen' / 'main' / self.chunk_names()[n]
 
     def test_reuse_and_invalidation(self):
         stats = self.gen(patch_file(MOV_W8_200))
         self.assertEqual((stats['emitted_functions'], stats['chunks_reused']), (3, 0))
         cache = json.loads((self.d / 'gen' / 'main' / 'lift_cache.json').read_text())
         self.assertEqual(cache['marker'], GENERATED_MARKER)
-        self.assertEqual(sorted(cache['chunks']), ['main_0000.c', 'main_0001.c', 'main_0002.c'])
+        self.assertEqual(sorted(cache['chunks']), sorted(self.chunk_names()))
+        self.assertEqual(len(cache['chunks']), 3)
         self.assertIn('rt_patch_on[0]', self.chunk(2).read_text())
         folded = (self.d / 'gen' / 'main' / 'folded.txt').read_text()
         self.assertIn('1020 1024', folded)
@@ -238,8 +245,9 @@ class LiftCache(unittest.TestCase):
         self.gen(patch_file(MOV_W8_200))
         p = self.d / 'gen' / 'main' / 'lift_cache.json'
         data = json.loads(p.read_text())
-        self.assertEqual(data['chunks']['main_0000.c']['folded'], [[0x1020, 0x1024]])
-        data['chunks']['main_0000.c']['folded'] = [[0x1060, 0x1064]]
+        first = self.chunk_names()[0]
+        self.assertEqual(data['chunks'][first]['folded'], [[0x1020, 0x1024]])
+        data['chunks'][first]['folded'] = [[0x1060, 0x1064]]
         p.write_text(json.dumps(data))
         self.assertEqual(self.gen(patch_file(MOV_W8_200))['chunks_reused'], 2)
         self.assertIn('1020 1024', (self.d / 'gen' / 'main' / 'folded.txt').read_text())
