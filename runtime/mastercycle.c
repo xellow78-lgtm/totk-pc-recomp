@@ -20,8 +20,8 @@
 // through the mod merge; without them the game refuses the request and the log says so). The pick makes the request
 // the plugin makes for its remote bombs (plugin+0x156ec): main+0x599670 (1.2.1: main+0xab92cc, the plugin's own
 // address map) on the instance at [main+0x3ad7450] (1.2.1: [main+0x4722920]), with
-//   x1 = &{actor name, 0}, x2 = &params, x3 = 0, w4 = 1, x5..x7 = 0, stack [0] = byte 0, [8] = &u32 result,
-//   [16] = &qword out (the second word of the name pair, as the plugin passes it).
+//   x1 = &{actor name, 0}, x2 = &params, x3 = &handle (below), w4 = 1, x5..x7 = 0, stack [0] = byte 0,
+//   [8] = &u32 result, [16] = 0.
 // params, 0x98 bytes, zero but for: +0x00 position, +0x0c rotation (3x3, rows), +0x30 scale (1, 1, 1),
 // +0x40 a pointer to an empty string, +0x90 the byte 7. main+0x599670 reads the stack arguments at [x29+0x60..]
 // after its 0x60-byte push, so they sit at the caller's sp, which this code lowers below the plugin's frame for the call.
@@ -29,15 +29,35 @@
 // vector's x and z, which the plugin uses for its throw). The bike appears SPAWN_AHEAD metres in front of Link, a little
 // above his feet, turned his way.
 //
-// This is stage 1 of the summon: one request per pick, no limit on bikes and no battery cost yet.
-// TOTK_MASTER_CYCLE=0: no wedge. TOTK_MASTER_CYCLE_ACTOR=<name>: the wedge summons that actor instead.
+// The request carries a handle (x3), as the plugin's Wolf Link summon passes one (plugin+0x69038): {+0 the pending
+// request, +8 an actor link (+0x10 in it the record, +0x18 the actor's id, -1 for none), +0x20 flags}, idle when the
+// request word is 0 and the id -1 (plugin+0x68e7c). While the request is pending, main+0x2ae4ca0(handle) (1.2.1
+// main+0xfc128c) says whether it finished and main+0x190b0c4(handle, handle+8, 1, 0) (1.2.1 main+0xec9c2c) takes the
+// new actor into the link (plugin+0x69170..0x691ac). The link's record (+0x10) holds the actor at +0x40 while its id at
+// +0x48 matches, the state word at actor+0x24 outside 7..11 (main+0x191294c, the game's link-to-actor read). One bike at
+// a time: a pick while it exists is refused.
+//
+// Riding (stage 2, the inline point at main+0x2daa20, the frame step, once a frame on the game's main thread): while
+// the bike exists, every frame keeps it upright (its roll pulled to the lean the steering asks for, its pitch left to
+// the ground) and, while Link sits on its seat, drives it: ZL gas, ZR brake and reverse, the left stick steers. Seated
+// means Link's position in the bike's frame lies on the saddle (SEAT_*). The bike's physics body is
+// [[[[actor+0x228]+0x50]+0x20]+0x150] (main+0xc3c734 returns the middle step: the plugin's Stasis reads it so,
+// plugin+0x690 and +0x700); its linear velocity sits at body+0xf8 and its angular velocity at body+0x104, written
+// through main+0x567750(body, &v) and main+0x25a1f0(body, &w) (1.2.1 main+0xacc874 and main+0xacc65c, which the
+// plugin's Stasis calls with zero vectors, plugin+0x1960; both compare the new vector with those fields first).
+// The numbers (DRIVE_*) are stage 2 placeholders; stage 3 takes BotW's handling.
+//
+// TOTK_MASTER_CYCLE=0: no wedge. TOTK_MASTER_CYCLE_ACTOR=<name>: the wedge summons that actor instead (no riding).
+// TOTK_MASTER_CYCLE_DRIVE=0: the bike is summoned but not driven or held upright.
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "cfg.h"
 #include "host.h"
+#include "input.h"
 #include "layout.h"
+#include "platform/platform.h"
 
 #if __has_include("patches.h")
 #include "patches.h"
@@ -59,6 +79,32 @@
 #define SPAWN_UP      0.5f
 #define BIKE_WEDGE    0
 
+#define FN_REQ_DONE   0x2ae4ca0     // main, 1.4.3: bool (handle): the request finished
+#define FN_REQ_TAKE   0x190b0c4     // main, 1.4.3: bool (handle, link, 1, 0): the new actor into the link
+#define FN_LINK_DROP  0x1aff9c      // main, 1.4.3: (link): lets go of a link whose actor is gone (1.2.1 main+0x9de880)
+#define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
+#define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
+#define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
+#define PENDING_NS    15000000000ull   // a request that has not finished by then is given up
+
+// Seated: Link's position in the bike's frame (right, up, forward from the bike's origin), metres.
+#define SEAT_SIDE     0.45f
+#define SEAT_UP_MIN   0.2f
+#define SEAT_UP_MAX   1.6f
+#define SEAT_BACK     (-1.0f)
+#define SEAT_FRONT    0.6f
+// Driving (stage 2 placeholders): m/s, m/s^2, rad/s, rad.
+#define DRIVE_VMAX    20.0f
+#define DRIVE_VREV    4.0f
+#define DRIVE_ACCEL   8.0f
+#define DRIVE_BRAKE   14.0f
+#define DRIVE_COAST   2.5f
+#define DRIVE_TURN    2.2f
+#define DRIVE_LEAN    0.35f
+#define DRIVE_ROLL_K  10.0f
+#define BUTTON_ZL     (1ull << 8)
+#define BUTTON_ZR     (1ull << 9)
+
 // Instructions of the BotW Abilities build this code knows, at plugin offsets: the loads of the provider pointer
 // (adrp-relative, so the same words wherever the plugin is placed).
 static const struct { uint32_t off, w[3]; } known[] = {
@@ -72,12 +118,25 @@ typedef struct {
     uint64_t provider[6];
     char icon[48], name[32], empty[8];
     uint16_t caption[24];
+    uint64_t holder[2];           // {actor name, 0}
+    uint8_t handle[0x40];         // the spawn request handle
+    float vec[2][4];              // the velocities handed to the body setters
 } Block;
 static Block *blk;   // guest-visible (mem_kernel_alloc)
 
 static uint64_t u64_at(uint64_t a) { return *(volatile uint64_t *)(uintptr_t)a; }
 
 static uint64_t guest(const void *p) { return (uint64_t)(uintptr_t)p; }
+
+enum { BIKE_NONE, BIKE_PENDING, BIKE_LINKED };
+static int bike_state;            // the main thread's (pick and frame step)
+static uint64_t pending_since;
+
+static void handle_reset(void) {
+    memset(blk->handle, 0, sizeof blk->handle);
+    *(int32_t *)(blk->handle + 0x18) = -1;
+    bike_state = BIKE_NONE;
+}
 
 static void host_icon(Cpu *c) { c->x[0] = (uint32_t)c->x[0] == BIKE_WEDGE ? guest(blk->icon) : 0; }
 static void host_pickable(Cpu *c) { c->x[0] = (uint32_t)c->x[0] == BIKE_WEDGE; }
@@ -115,6 +174,11 @@ static void host_pick(Cpu *c) {
     static uint64_t picks;
     if ((uint32_t)c->x[0] != BIKE_WEDGE) return;
     uint64_t n = ++picks;
+    if (bike_state != BIKE_NONE) {
+        rt_log("mastercycle: summon %llu refused, the bike is already %s", (unsigned long long)n,
+               bike_state == BIKE_PENDING ? "on its way" : "out");
+        return;
+    }
     uint64_t player = player_actor();
     if (!player) {
         rt_log("mastercycle: summon refused, Link's actor not found");
@@ -139,10 +203,10 @@ static void host_pick(Cpu *c) {
     uint64_t sp0 = c->sp, frame = (sp0 - 0x200) & ~0xfull;
     uint8_t *f = (uint8_t *)(uintptr_t)frame;
     memset(f, 0, 0x100);
-    uint64_t holder = frame + 0x40, out = frame + 0x48, result = frame + 0x50, params = frame + 0x60;
-    *(uint64_t *)(f + 0x08) = result;   // stack argument 1
-    *(uint64_t *)(f + 0x10) = out;      // stack argument 2; argument 0 is the zero byte at +0
-    *(uint64_t *)(f + 0x40) = guest(blk->name);
+    uint64_t result = frame + 0x50, params = frame + 0x60;
+    *(uint64_t *)(f + 0x08) = result;   // stack argument 1; argument 0 is the zero byte at +0, argument 2 is 0
+    handle_reset();
+    blk->holder[0] = guest(blk->name), blk->holder[1] = 0;
     float *pf = (float *)(f + 0x60);
     memcpy(pf, pos, sizeof pos);
     memcpy(pf + 3, rot, sizeof rot);
@@ -151,12 +215,159 @@ static void host_pick(Cpu *c) {
     f[0x60 + 0x90] = 7;
 
     c->sp = frame;
-    uint64_t r = rt_call(c, MOD_MAIN_BASE + SPAWN_FN, 8, inst, holder, params, (uint64_t)0, (uint64_t)1, (uint64_t)0,
-                         (uint64_t)0, (uint64_t)0);
+    uint64_t r = rt_call(c, MOD_MAIN_BASE + SPAWN_FN, 8, inst, guest(blk->holder), params, guest(blk->handle),
+                         (uint64_t)1, (uint64_t)0, (uint64_t)0, (uint64_t)0);
     c->sp = sp0;
+    if (r & 1) bike_state = BIKE_PENDING, pending_since = plat_now_ns();
     rt_log("mastercycle: summon %llu: %s at %.1f %.1f %.1f, accepted %u, result %u", (unsigned long long)n, blk->name,
            pos[0], pos[1], pos[2], (unsigned)(r & 0xff), *(uint32_t *)(f + 0x50));
 }
+
+#ifdef RT_INLINE_COUNT
+// ---- riding
+typedef struct { float x, y, z; } V3;
+static V3 v3(float x, float y, float z) { return (V3){x, y, z}; }
+static V3 add(V3 a, V3 b) { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+static V3 sub(V3 a, V3 b) { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+static V3 mul(V3 a, float k) { return v3(a.x * k, a.y * k, a.z * k); }
+static float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static V3 cross(V3 a, V3 b) { return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+static int finite3(V3 a) { return isfinite(a.x) && isfinite(a.y) && isfinite(a.z); }
+static V3 load3(uint64_t a) { const float *p = (const float *)(uintptr_t)a; return v3(p[0], p[1], p[2]); }
+
+// The bike's actor while the link holds it (main+0x191294c without the reference count), else 0.
+static uint64_t bike_actor(void) {
+    int32_t id = *(int32_t *)(blk->handle + 0x18);
+    if (id == -1) return 0;
+    uint64_t rec = u64_at(guest(blk->handle) + 0x10);
+    if (!rec || (rec & 7) || !mem_guest_readable(rec + 0x40, 0x10)) return 0;
+    if (*(volatile int32_t *)(uintptr_t)(rec + 0x48) != id) return 0;
+    uint64_t actor = u64_at(rec + 0x40);
+    if (!actor || (actor & 7) || !mem_guest_readable(actor, 0x300)) return 0;
+    uint32_t st = *(volatile uint32_t *)(uintptr_t)(actor + 0x24);
+    return st - 7 < 5 ? 0 : actor;
+}
+
+// The actor's main physics body, else 0.
+static uint64_t main_body(uint64_t actor) {
+    static const uint32_t step[] = {0x228, 0x50, 0x20, 0x150};
+    uint64_t a = actor;
+    for (unsigned i = 0; i < sizeof step / sizeof *step; i++) {
+        if (!mem_guest_readable(a + step[i], 8)) return 0;
+        a = u64_at(a + step[i]);
+        if (!a || (a & 7)) return 0;
+    }
+    return mem_guest_readable(a, 0x140) ? a : 0;
+}
+
+static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
+    float *p = blk->vec[slot];
+    p[0] = v.x, p[1] = v.y, p[2] = v.z, p[3] = 0;
+    rt_call(c, MOD_MAIN_BASE + fn, 2, body, guest(p));
+}
+
+static void drive(Cpu *c, uint64_t actor) {
+    static uint64_t last_ns, last_log;
+    static int seated, logged_body;
+    static float speed;
+    uint64_t now = plat_now_ns();
+    float dt = last_ns ? (float)((now - last_ns) * 1e-9) : 1.0f / 60;
+    last_ns = now;
+    if (dt < 1.0f / 240) dt = 1.0f / 240;
+    if (dt > 1.0f / 15) dt = 1.0f / 15;
+    uint64_t body = main_body(actor);
+    if (!body) {
+        if (!logged_body)
+            logged_body = 1, rt_log("mastercycle: the bike has no physics body (actor %#llx); not driven",
+                                    (unsigned long long)actor);
+        return;
+    }
+    const float *r = (const float *)(uintptr_t)(actor + 0x2c0);
+    V3 pos = load3(actor + 0x2b4), right = v3(r[0], r[3], r[6]), up = v3(r[1], r[4], r[7]), fwd = v3(r[2], r[5], r[8]);
+    V3 vel = load3(body + 0xf8), ang = load3(body + 0x104);
+    if (!finite3(pos) || !finite3(right) || !finite3(up) || !finite3(fwd) || !finite3(vel) || !finite3(ang)) return;
+    float fl = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z), rl = sqrtf(right.x * right.x + right.z * right.z);
+    if (fl < 0.05f || rl < 0.05f) return;   // standing on its nose or tail: left to the physics
+    V3 fwd_h = v3(fwd.x / fl, 0, fwd.z / fl), right_h = v3(right.x / rl, 0, right.z / rl);
+
+    uint64_t player = player_actor();
+    int on = 0;
+    if (player) {
+        V3 d = sub(load3(player + 0x2b4), pos);
+        float sx = dot(d, right), sy = dot(d, up), sz = dot(d, fwd);
+        on = finite3(d) && fabsf(sx) < SEAT_SIDE && sy > SEAT_UP_MIN && sy < SEAT_UP_MAX && sz > SEAT_BACK &&
+             sz < SEAT_FRONT;
+    }
+    if (on != seated) {
+        seated = on;
+        speed = dot(vel, fwd_h);
+        rt_log("mastercycle: Link %s the bike", on ? "sits on" : "is off");
+    }
+
+    uint64_t buttons = 0;
+    int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    float steer = 0, yaw = 0;
+    if (seated) {
+        input_poll(&buttons, &lx, &ly, &rx, &ry);
+        float actual = dot(vel, fwd_h);
+        if (fabsf(actual) + 1.0f < fabsf(speed)) speed = actual;   // held back (a wall, a slope): no pushing through
+        if (buttons & BUTTON_ZL) speed += DRIVE_ACCEL * dt;
+        else if (buttons & BUTTON_ZR) speed -= DRIVE_BRAKE * dt;
+        else speed -= (speed > 0 ? 1.f : -1.f) * fminf(fabsf(speed), DRIVE_COAST * dt);
+        if (speed > DRIVE_VMAX) speed = DRIVE_VMAX;
+        if (speed < -DRIVE_VREV) speed = -DRIVE_VREV;
+        steer = lx / 32767.0f;   // right positive
+        // the sign of the yaw (about +y) that swings the nose toward the bike's right
+        float toward_right = dot(v3(fwd_h.z, 0, -fwd_h.x), right_h) >= 0 ? 1.f : -1.f;
+        float grip = fminf(1.0f, fabsf(speed) / 3.0f);
+        yaw = steer * DRIVE_TURN * grip * (speed < 0 ? -1.f : 1.f) * toward_right;
+        set_vec(c, FN_SET_LINVEL, body, 0, add(mul(fwd_h, speed), v3(0, vel.y, 0)));
+    }
+    // roll toward the lean the turn asks for, pitch kept, yaw from the stick while seated (else kept)
+    float lean = steer * DRIVE_LEAN * fminf(1.0f, fabsf(speed) / 10.0f);
+    V3 want_up = add(v3(0, 1, 0), mul(right_h, tanf(lean)));
+    want_up = mul(want_up, 1.0f / sqrtf(dot(want_up, want_up)));
+    V3 err = cross(up, want_up);
+    V3 roll = mul(fwd, dot(err, fwd) * DRIVE_ROLL_K);
+    V3 pitch = mul(right, dot(ang, right));
+    V3 turn = seated ? v3(0, yaw, 0) : v3(0, ang.y, 0);
+    set_vec(c, FN_SET_ANGVEL, body, 1, add(add(roll, pitch), turn));
+
+    if (seated && now - last_log > 2000000000ull) {
+        last_log = now;
+        rt_log("mastercycle: drive speed %.1f m/s (moving %.1f), steer %.2f, buttons %#llx, roll error %.2f", speed,
+               dot(vel, fwd_h), steer, (unsigned long long)buttons, dot(err, fwd));
+    }
+}
+
+static void frame_step(Cpu *c) {
+    if (!blk || bike_state == BIKE_NONE) return;
+    Cpu saved = *c;   // an inline point: the game's registers come back as they were
+    if (bike_state == BIKE_PENDING) {
+        if (rt_call(c, MOD_MAIN_BASE + FN_REQ_DONE, 1, guest(blk->handle)) & 1) {
+            uint64_t took = rt_call(c, MOD_MAIN_BASE + FN_REQ_TAKE, 4, guest(blk->handle), guest(blk->handle) + 8,
+                                    (uint64_t)1, (uint64_t)0) & 1;
+            int32_t id = *(int32_t *)(blk->handle + 0x18);
+            rt_log("mastercycle: the bike is out (taken %u, id %d)", (unsigned)took, id);
+            if (id == -1) handle_reset();
+            else bike_state = BIKE_LINKED;
+        } else if (plat_now_ns() - pending_since > PENDING_NS) {
+            rt_log("mastercycle: the summon did not finish in %llu s; given up", PENDING_NS / 1000000000ull);
+            handle_reset();
+        }
+    } else {
+        uint64_t actor = bike_actor();
+        if (!actor) {
+            rt_log("mastercycle: the bike is gone");
+            rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);   // as the plugin's Wolf Link, +0x69234
+            handle_reset();
+        } else if (!strcmp(blk->name, "MasterCycleZero")) {
+            drive(c, actor);
+        }
+    }
+    *c = saved;
+}
+#endif
 
 void mastercycle_attach(void) {
     if (!RT_V143) return;
@@ -193,8 +404,15 @@ void mastercycle_attach(void) {
         blk->provider[4] = HOST_CAPTION;
         blk->provider[5] = HOST_PICK;
         *(volatile uint64_t *)(uintptr_t)slot = guest(blk->provider);
+        handle_reset();
         rt_log("mastercycle: Master Cycle Zero wedge on the third page of %s's wheel (BotW Abilities) "
                "(TOTK_MASTER_CYCLE=0: none)", m->name);
+#ifdef RT_INLINE_COUNT
+        const char *d = cfg_get("TOTK_MASTER_CYCLE_DRIVE");
+        if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
+        else if (!rt_inline_host(FRAME_STEP, frame_step))
+            rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt); no riding", FRAME_STEP);
+#endif
         return;
     }
     rt_log("mastercycle: no BotW Abilities plugin of the build this code knows; no Master Cycle wedge");
