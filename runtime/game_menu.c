@@ -334,15 +334,17 @@ static void show_page(Cpu *c) {
 
 #define SITE_FOCUS G(0x218d120ull)   // the focus pass's call (main+0x218d0cc): the screen in x20
 static void host_list(Cpu *c) {
-    uint64_t site = c->x[30] - 4;
-    if (site == SITE_BUILDER) g_screen = c->x[20], g_list = c->x[0];
-    extend(c->x[0], site == SITE_BUILDER);
+    // rt_call leaves the caller-saved registers as the called function left them, so the list and the screen are
+    // read before live_apply calls the screen's passes
+    uint64_t site = c->x[30] - 4, list = c->x[0];
+    if (site == SITE_BUILDER) g_screen = c->x[20], g_list = list;
+    extend(list, site == SITE_BUILDER);
     if (site == SITE_BUILDER) g_fresh = live_mode();
     // the first count call of this screen after it placed its buttons (the layout pass set the scroll bar, +0x208)
     uint64_t s = site == SITE_SETUP || site == SITE_REBIND ? c->x[19] : site == SITE_FOCUS ? c->x[20] : 0;
     if (g_fresh && !g_in_apply && s && s == g_screen && rd64(s + 0x208))
         live_apply(c, s, site == SITE_FOCUS);
-    c->x[0] = rt_call(c, G_LIST_COUNT, 1, c->x[0]);
+    c->x[0] = rt_call(c, G_LIST_COUNT, 1, list);
 }
 
 // ---- texts: UTF-16 copies in guest memory, one per label, renewed when the text changes (another language)
@@ -507,6 +509,7 @@ static void host_set_enum(Cpu *c) {   // (mgr, hash, ctx, key)
         if (g_hash[i] == want) {
             choice_set(r, i);
             if (r->get == page_get && live_mode()) show_page(c);
+            break;
         }
     c->x[0] = 1;
 }
