@@ -50,9 +50,11 @@
 // The numbers (DRIVE_*) are stage 2 placeholders; stage 3 takes BotW's handling.
 //
 // TOTK_MASTER_CYCLE=0: no wedge. TOTK_MASTER_CYCLE_ACTOR=<name>: the wedge summons that actor instead (no riding).
-// TOTK_MASTER_CYCLE_DRIVE=0: the bike is summoned but not driven or held upright.
+// TOTK_MASTER_CYCLE_DRIVE=0: the bike is summoned but not driven or held upright. TOTK_MASTER_CYCLE_SPEED=<m/s>:
+// its top speed (5 to 60).
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cfg.h"
@@ -96,9 +98,9 @@
 #define SEAT_BACK     (-1.0f)
 #define SEAT_FRONT    0.6f
 // Driving (stage 2 placeholders): m/s, m/s^2, rad/s, rad.
-#define DRIVE_VMAX    20.0f
+#define DRIVE_VMAX    26.0f         // TOTK_MASTER_CYCLE_SPEED overrides it
 #define DRIVE_VREV    4.0f
-#define DRIVE_ACCEL   8.0f
+#define DRIVE_ACCEL   10.0f
 #define DRIVE_BRAKE   14.0f
 #define DRIVE_COAST   2.5f
 #define DRIVE_TURN    2.2f
@@ -267,6 +269,8 @@ static uint64_t main_body(uint64_t actor) {
     return mem_guest_readable(a, 0x140) ? a : 0;
 }
 
+static float drive_vmax = DRIVE_VMAX;
+
 static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
     float *p = blk->vec[slot];
     p[0] = v.x, p[1] = v.y, p[2] = v.z, p[3] = 0;
@@ -323,7 +327,7 @@ static void drive(Cpu *c, uint64_t actor) {
         if (buttons & BUTTON_ZL) speed += DRIVE_ACCEL * dt;
         else if (buttons & BUTTON_ZR) speed -= DRIVE_BRAKE * dt;
         else speed -= (speed > 0 ? 1.f : -1.f) * fminf(fabsf(speed), DRIVE_COAST * dt);
-        if (speed > DRIVE_VMAX) speed = DRIVE_VMAX;
+        if (speed > drive_vmax) speed = drive_vmax;
         if (speed < -DRIVE_VREV) speed = -DRIVE_VREV;
         steer = lx / 32767.0f;   // right positive
         // the sign of the yaw (about +y) that swings the nose toward the bike's right
@@ -421,6 +425,8 @@ void mastercycle_attach(void) {
         rt_log("mastercycle: Master Cycle Zero wedge on the third page of %s's wheel (BotW Abilities) "
                "(TOTK_MASTER_CYCLE=0: none)", m->name);
 #ifdef RT_INLINE_COUNT
+        const char *v = cfg_get("TOTK_MASTER_CYCLE_SPEED");
+        if (v && atof(v) >= 5 && atof(v) <= 60) drive_vmax = (float)atof(v);
         const char *d = cfg_get("TOTK_MASTER_CYCLE_DRIVE");
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
