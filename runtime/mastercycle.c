@@ -41,9 +41,9 @@
 // Riding (the inline point at main+0x2daa20, the frame step, once a frame on the game's main thread): while the bike
 // exists, every frame keeps it upright (its roll pulled to the lean the steering asks for, its pitch left to the
 // ground but its spin bounded, its yaw spin damped while nobody rides it) and, while Link sits on its seat and it
-// stands less than 75 degrees over, drives it with BotW's buttons: A (or ZL) gas, B (or ZR) brake and reverse, the
-// left stick steers, B with the stick sideways while going fast drifts, the stick down while going pulls a wheelie,
-// L jumps, and the stick alone while stopped turns it on the spot (BOTW_* are BotW's own numbers, the rest chosen); its
+// stands less than 75 degrees over, drives it: the left stick forward (or A) is the gas, the stick back (or B) brakes
+// and reverses, the stick steers, B with the stick sideways while going fast drifts, A with the stick back pulls a
+// wheelie, L jumps, and the stick alone while stopped turns it on the spot (BOTW_* are BotW's own numbers, the rest chosen); its
 // climb speed is
 // capped to what the slope under it asks for, so a bump does not throw it, and past about 45 degrees nose up it gets
 // no throttle. A short loss of speed (a slope, snow) is driven through; held back for DRIVE_STALL_S (a wall), the
@@ -160,13 +160,12 @@
 #define SPIN_TURN     2.5f          // rad/s: the turn on the spot while stopped
 #define GROUND_SPREAD 0.6f          // m/s: vertical speed this steady over GROUND_S counts as on the ground
 #define GROUND_S      0.15f
-// BotW's buttons (A gas, B brake, B and the stick sideways while going: drift, the stick down while going: wheelie,
-// L jump); ZL and ZR still work as gas and brake
+// The controls: the left stick forward is the gas (as far as it is pushed) and A full gas; the stick back or B brakes
+// and reverses; B with the stick sideways while going fast drifts; A with the stick back pulls a wheelie; L jumps.
+// ZL and ZR are left to the game (ZL is its lock-on, under which A talks to people).
 #define BUTTON_A      (1ull << 0)
 #define BUTTON_B      (1ull << 1)
 #define BUTTON_L      (1ull << 6)
-#define BUTTON_ZL     (1ull << 8)
-#define BUTTON_ZR     (1ull << 9)
 
 // Instructions of the BotW Abilities build this code knows, at plugin offsets: the loads of the provider pointer
 // (adrp-relative, so the same words wherever the plugin is placed).
@@ -486,8 +485,11 @@ static void drive(Cpu *c, uint64_t actor) {
     if (!seated) drifting = 0, wheelie = 0;
     if (seated) {
         input_poll(&buttons, &lx, &ly, &rx, &ry);
-        uint64_t gas = buttons & (BUTTON_A | BUTTON_ZL), brake = buttons & (BUTTON_B | BUTTON_ZR);
-        float stick_down = -ly / 32767.0f;
+        float stick_up = ly / 32767.0f, stick_down = -stick_up;
+        // throttle 0..1: A is full, else the stick forward past a small dead zone
+        float throttle = (buttons & BUTTON_A) ? 1.0f : stick_up > 0.15f ? fminf(1.0f, (stick_up - 0.15f) / 0.7f) : 0;
+        int gas = throttle > 0, a_held = (buttons & BUTTON_A) != 0;
+        int brake = (buttons & BUTTON_B) || (!a_held && stick_down > 0.5f);
         float actual = dot(vel, fwd_h);
         // held back for a while (a wall, a rock): the asked speed falls to the real one, so it does not shove on.
         // Short losses (a slope's first metres, snow, a bump) leave it alone.
@@ -500,15 +502,15 @@ static void drive(Cpu *c, uint64_t actor) {
         steer = lx / 32767.0f;   // right positive
         // drift (BotW: B and the stick sideways while going fast): starts above BOTW_DRIFT_ALLOW_V with the stick past
         // BOTW_DRIFT_ALLOW_ST, ends below BOTW_DRIFT_ABORT_V, with the stick back or B let go
-        if (!drifting && gas && brake && speed > BOTW_DRIFT_ALLOW_V && fabsf(steer) > BOTW_DRIFT_ALLOW_ST && grounded) {
+        if (!drifting && (buttons & BUTTON_B) && speed > BOTW_DRIFT_ALLOW_V && fabsf(steer) > BOTW_DRIFT_ALLOW_ST && grounded) {
             drifting = 1, travel = fwd_h;
             rt_log("mastercycle: drift at %.1f m/s", speed);
-        } else if (drifting && (!brake || speed < BOTW_DRIFT_ABORT_V || fabsf(steer) < BOTW_DRIFT_ABORT_ST)) {
+        } else if (drifting && (!(buttons & BUTTON_B) || speed < BOTW_DRIFT_ABORT_V || fabsf(steer) < BOTW_DRIFT_ABORT_ST)) {
             drifting = 0;
         }
         if (steep) ;
         else if (drifting) speed += (fminf(drive_vmax * BOTW_DRIFT_SPEED, speed) - speed) * fminf(1.0f, 2.0f * dt);
-        else if (gas && !brake) speed += DRIVE_ACCEL * dt;
+        else if (gas && !brake) speed += DRIVE_ACCEL * throttle * dt;
         else if (brake) speed -= DRIVE_BRAKE * dt;
         else speed -= (speed > 0 ? 1.f : -1.f) * fminf(fabsf(speed), DRIVE_COAST * dt);
         if (speed > drive_vmax) speed = drive_vmax;
@@ -523,11 +525,11 @@ static void drive(Cpu *c, uint64_t actor) {
         // wheelie (BotW: the stick down while going): starts with the bike within BOTW_WHEELIE_RANGE of level, lasts
         // while held up to BOTW_WHEELIE_S, then none for BOTW_WHEELIE_COOL_S
         float pitch_deg = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y))) * 57.29578f;
-        if (!wheelie && gas && stick_down > 0.7f && speed > 3.0f && grounded && wheelie_cool <= 0 &&
+        if (!wheelie && a_held && stick_down > 0.7f && speed > 3.0f && grounded && wheelie_cool <= 0 &&
             fabsf(pitch_deg) < BOTW_WHEELIE_RANGE) {
             wheelie = 1, wheelie_t = 0, wheelie_pitch = pitch_deg;
             rt_log("mastercycle: wheelie at %.1f m/s", speed);
-        } else if (wheelie && (stick_down < 0.4f || !gas || (wheelie_t += dt) > BOTW_WHEELIE_S)) {
+        } else if (wheelie && (stick_down < 0.4f || !a_held || (wheelie_t += dt) > BOTW_WHEELIE_S)) {
             wheelie = 0, wheelie_cool = BOTW_WHEELIE_COOL_S;
         }
         // jump (BotW: L) from the ground, BOTW_JUMP_INTERVAL apart
