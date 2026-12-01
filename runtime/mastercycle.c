@@ -39,7 +39,9 @@
 //
 // Riding (stage 2, the inline point at main+0x2daa20, the frame step, once a frame on the game's main thread): while
 // the bike exists, every frame keeps it upright (its roll pulled to the lean the steering asks for, its pitch left to
-// the ground) and, while Link sits on its seat, drives it: ZL gas, ZR brake and reverse, the left stick steers. Seated
+// the ground but its spin bounded, its yaw spin damped while nobody rides it) and, while Link sits on its seat and it
+// stands less than 60 degrees over, drives it: ZL gas, ZR brake and reverse, the left stick steers; its climb speed is
+// capped so a bump does not throw it. Seated
 // means Link's position in the bike's frame lies on the saddle (SEAT_*). The bike's physics body is
 // [[[[actor+0x228]+0x50]+0x20]+0x150] (main+0xc3c734 returns the middle step: the plugin's Stasis reads it so,
 // plugin+0x690 and +0x700); its linear velocity sits at body+0xf8 and its angular velocity at body+0x104, written
@@ -102,6 +104,11 @@
 #define DRIVE_TURN    2.2f
 #define DRIVE_LEAN    0.35f
 #define DRIVE_ROLL_K  10.0f
+#define DRIVE_ROLL_MAX 4.0f         // rad/s: the most the uprighting turns it
+#define DRIVE_PITCH_MAX 3.0f        // rad/s: pitch spin kept below this
+#define DRIVE_UP_MAX  4.0f          // m/s: the most it climbs while driven (a bump does not throw it)
+#define DRIVE_TILT    0.5f          // up.y below this (60 degrees over): not driven, only uprighted
+#define DRIVE_YAW_DAMP 0.85f        // per frame while nobody rides it
 #define BUTTON_ZL     (1ull << 8)
 #define BUTTON_ZR     (1ull << 9)
 
@@ -282,8 +289,9 @@ static void drive(Cpu *c, uint64_t actor) {
                                     (unsigned long long)actor);
         return;
     }
+    // the rotation's columns are the bike's x, y and z axes; with y up and z forward, x points to its left
     const float *r = (const float *)(uintptr_t)(actor + 0x2c0);
-    V3 pos = load3(actor + 0x2b4), right = v3(r[0], r[3], r[6]), up = v3(r[1], r[4], r[7]), fwd = v3(r[2], r[5], r[8]);
+    V3 pos = load3(actor + 0x2b4), right = v3(-r[0], -r[3], -r[6]), up = v3(r[1], r[4], r[7]), fwd = v3(r[2], r[5], r[8]);
     V3 vel = load3(body + 0xf8), ang = load3(body + 0x104);
     if (!finite3(pos) || !finite3(right) || !finite3(up) || !finite3(fwd) || !finite3(vel) || !finite3(ang)) return;
     float fl = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z), rl = sqrtf(right.x * right.x + right.z * right.z);
@@ -307,7 +315,8 @@ static void drive(Cpu *c, uint64_t actor) {
     uint64_t buttons = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     float steer = 0, yaw = 0;
-    if (seated) {
+    int upright = up.y > DRIVE_TILT;
+    if (seated && upright) {
         input_poll(&buttons, &lx, &ly, &rx, &ry);
         float actual = dot(vel, fwd_h);
         if (fabsf(actual) + 1.0f < fabsf(speed)) speed = actual;   // held back (a wall, a slope): no pushing through
@@ -321,16 +330,20 @@ static void drive(Cpu *c, uint64_t actor) {
         float toward_right = dot(v3(fwd_h.z, 0, -fwd_h.x), right_h) >= 0 ? 1.f : -1.f;
         float grip = fminf(1.0f, fabsf(speed) / 3.0f);
         yaw = steer * DRIVE_TURN * grip * (speed < 0 ? -1.f : 1.f) * toward_right;
-        set_vec(c, FN_SET_LINVEL, body, 0, add(mul(fwd_h, speed), v3(0, vel.y, 0)));
+        set_vec(c, FN_SET_LINVEL, body, 0, add(mul(fwd_h, speed), v3(0, fminf(vel.y, DRIVE_UP_MAX), 0)));
+    } else if (seated) {
+        speed = dot(vel, fwd_h);
     }
     // roll toward the lean the turn asks for, pitch kept, yaw from the stick while seated (else kept)
     float lean = steer * DRIVE_LEAN * fminf(1.0f, fabsf(speed) / 10.0f);
     V3 want_up = add(v3(0, 1, 0), mul(right_h, tanf(lean)));
     want_up = mul(want_up, 1.0f / sqrtf(dot(want_up, want_up)));
     V3 err = cross(up, want_up);
-    V3 roll = mul(fwd, dot(err, fwd) * DRIVE_ROLL_K);
-    V3 pitch = mul(right, dot(ang, right));
-    V3 turn = seated ? v3(0, yaw, 0) : v3(0, ang.y, 0);
+    float rk = upright ? dot(err, fwd) * DRIVE_ROLL_K : dot(err, fwd) >= 0 ? DRIVE_ROLL_MAX : -DRIVE_ROLL_MAX;
+    V3 roll = mul(fwd, fmaxf(-DRIVE_ROLL_MAX, fminf(DRIVE_ROLL_MAX, rk)));
+    float pr = dot(ang, right);
+    V3 pitch = mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)));
+    V3 turn = seated && upright ? v3(0, yaw, 0) : v3(0, ang.y * DRIVE_YAW_DAMP, 0);
     set_vec(c, FN_SET_ANGVEL, body, 1, add(add(roll, pitch), turn));
 
     if (seated && now - last_log > 2000000000ull) {
