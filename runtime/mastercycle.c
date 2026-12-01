@@ -35,7 +35,8 @@
 // main+0xfc128c) says whether it finished and main+0x190b0c4(handle, handle+8, 1, 0) (1.2.1 main+0xec9c2c) takes the
 // new actor into the link (plugin+0x69170..0x691ac). The link's record (+0x10) holds the actor at +0x40 while its id at
 // +0x48 matches, the state word at actor+0x24 outside 7..11 (main+0x191294c, the game's link-to-actor read). One bike at
-// a time: a pick while it exists is refused.
+// a time: a pick while it is on its way is refused; a pick while it is out sends that bike away (main+0x63baa8(actor,
+// 0), 1.2.1 main+0x83aa68, the call the plugin retires its remote bombs and Wolf Link with) and summons a new one.
 //
 // Riding (stage 2, the inline point at main+0x2daa20, the frame step, once a frame on the game's main thread): while
 // the bike exists, every frame keeps it upright (its roll pulled to the lean the steering asks for, its pitch left to
@@ -43,7 +44,8 @@
 // stands less than 60 degrees over, drives it: ZL gas, ZR brake and reverse, the left stick steers; its climb speed is
 // capped to what the slope under it asks for, so a bump does not throw it, and past about 45 degrees nose up it gets
 // no throttle. A short loss of speed (a slope, snow) is driven through; held back for DRIVE_STALL_S (a wall), the
-// asked speed drops to the real one. Seated
+// asked speed drops to the real one. Tipped more than 60 degrees (or on its nose or tail) nobody rides it, its spin
+// is damped so it comes to rest, and after lying still for a second it is turned back onto its wheels (tipped). Seated
 // means Link's position in the bike's frame lies on the saddle (SEAT_*). The bike's physics body is
 // [[[[actor+0x228]+0x50]+0x20]+0x150] (main+0xc3c734 returns the middle step: the plugin's Stasis reads it so,
 // plugin+0x690 and +0x700); its linear velocity sits at body+0xf8 and its angular velocity at body+0x104, written
@@ -97,6 +99,7 @@
 #define FN_REQ_DONE   0x2ae4ca0     // main, 1.4.3: bool (handle): the request finished
 #define FN_REQ_TAKE   0x190b0c4     // main, 1.4.3: bool (handle, link, 1, 0): the new actor into the link
 #define FN_LINK_DROP  0x1aff9c      // main, 1.4.3: (link): lets go of a link whose actor is gone (1.2.1 main+0x9de880)
+#define FN_ACTOR_RETIRE 0x63baa8    // main, 1.4.3: (actor, 0): asks the actor to go away (1.2.1 main+0x83aa68)
 #define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
 #define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
@@ -127,8 +130,13 @@
 #define DRIVE_CLIMB_MAX 0.7f        // fwd.y above this (about 45 degrees nose up): no throttle, it rolls back
 #define DRIVE_STALL   0.5f          // moving below this share of the asked speed...
 #define DRIVE_STALL_S 0.4f          // ...for this many seconds: held back (a wall), the asked speed drops to the real one
-#define DRIVE_TILT    0.5f          // up.y below this (60 degrees over): not driven, only uprighted
+#define DRIVE_TILT    0.5f          // up.y below this (60 degrees over): tipped, see tipped()
 #define DRIVE_YAW_DAMP 0.85f        // per frame while nobody rides it
+#define TIP_DAMP      0.9f          // per frame: a tipped bike's spin
+#define TIP_STILL     1.5f          // m/s and rad/s: below both a tipped bike counts as lying still
+#define TIP_SETTLE_S  1.0f          // s lying still before it is turned back up
+#define TIP_RIGHT     2.5f          // rad/s: the turn back up
+#define TIP_RIGHT_S   1.5f          // s: the longest one try lasts
 #define BUTTON_ZL     (1ull << 8)
 #define BUTTON_ZR     (1ull << 9)
 
@@ -199,14 +207,36 @@ static uint64_t player_actor(void) {
     return 0;
 }
 
+// The bike's actor while the link holds it (main+0x191294c without the reference count), else 0.
+static uint64_t bike_actor(void) {
+    int32_t id = *(int32_t *)(blk->handle + 0x18);
+    if (id == -1) return 0;
+    uint64_t rec = u64_at(guest(blk->handle) + 0x10);
+    if (!rec || (rec & 7) || !mem_guest_readable(rec + 0x40, 0x10)) return 0;
+    if (*(volatile int32_t *)(uintptr_t)(rec + 0x48) != id) return 0;
+    uint64_t actor = u64_at(rec + 0x40);
+    if (!actor || (actor & 7) || !mem_guest_readable(actor, 0x300)) return 0;
+    uint32_t st = *(volatile uint32_t *)(uintptr_t)(actor + 0x24);
+    return st - 7 < 5 ? 0 : actor;
+}
+
 static void host_pick(Cpu *c) {
     static uint64_t picks;
     if ((uint32_t)c->x[0] != BIKE_WEDGE) return;
     uint64_t n = ++picks;
-    if (bike_state != BIKE_NONE) {
-        rt_log("mastercycle: summon %llu refused, the bike is already %s", (unsigned long long)n,
-               bike_state == BIKE_PENDING ? "on its way" : "out");
+    if (bike_state == BIKE_PENDING) {
+        rt_log("mastercycle: summon %llu refused, the bike is already on its way", (unsigned long long)n);
         return;
+    }
+    if (bike_state == BIKE_LINKED) {
+        // summoned again while it is out: the old one goes (as the plugin retires its remote bombs and Wolf Link,
+        // plugin+0x692fc) and a new one comes in front of Link, as BotW's rune brings the bike back
+        uint64_t old = bike_actor();
+        if (old) rt_call(c, MOD_MAIN_BASE + FN_ACTOR_RETIRE, 2, old, (uint64_t)0);
+        rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);
+        handle_reset();
+        rt_log("mastercycle: summon %llu: the bike out (%#llx) is sent away for a new one", (unsigned long long)n,
+               (unsigned long long)old);
     }
     uint64_t player = player_actor();
     if (!player) {
@@ -263,19 +293,6 @@ static float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static V3 cross(V3 a, V3 b) { return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
 static int finite3(V3 a) { return isfinite(a.x) && isfinite(a.y) && isfinite(a.z); }
 static V3 load3(uint64_t a) { const float *p = (const float *)(uintptr_t)a; return v3(p[0], p[1], p[2]); }
-
-// The bike's actor while the link holds it (main+0x191294c without the reference count), else 0.
-static uint64_t bike_actor(void) {
-    int32_t id = *(int32_t *)(blk->handle + 0x18);
-    if (id == -1) return 0;
-    uint64_t rec = u64_at(guest(blk->handle) + 0x10);
-    if (!rec || (rec & 7) || !mem_guest_readable(rec + 0x40, 0x10)) return 0;
-    if (*(volatile int32_t *)(uintptr_t)(rec + 0x48) != id) return 0;
-    uint64_t actor = u64_at(rec + 0x40);
-    if (!actor || (actor & 7) || !mem_guest_readable(actor, 0x300)) return 0;
-    uint32_t st = *(volatile uint32_t *)(uintptr_t)(actor + 0x24);
-    return st - 7 < 5 ? 0 : actor;
-}
 
 // The actor's main physics body, else 0.
 static uint64_t main_body(uint64_t actor) {
@@ -349,6 +366,31 @@ static void ride_pose(Cpu *c, uint64_t player, int near, int seated, float speed
     }
 }
 
+// Tipped-over handling (drive): righting is the time spent turning it back up, settled the time it has lain still.
+static float righting, settled;
+
+// A tipped bike: its spin is damped each frame so it comes to rest instead of spinning on; once it has lain still for
+// TIP_SETTLE_S it is turned about the axis that brings its up toward world up at TIP_RIGHT rad/s, for at most
+// TIP_RIGHT_S (then it rests again before the next try, so a bike that cannot come up does not spin there).
+static void tipped(Cpu *c, uint64_t body, V3 up, V3 vel, V3 ang, float dt) {
+    V3 w = mul(ang, TIP_DAMP);
+    if (righting > 0) {
+        V3 a = cross(up, v3(0, 1, 0));
+        float al = sqrtf(dot(a, a));
+        // upside down the axis is not defined; any horizontal one will do
+        a = al > 0.05f ? mul(a, 1.0f / al) : v3(1, 0, 0);
+        w = add(sub(w, mul(a, dot(w, a))), mul(a, TIP_RIGHT));
+        righting += dt;
+        if (righting > TIP_RIGHT_S) righting = 0, settled = 0;
+    } else if (dot(vel, vel) < TIP_STILL * TIP_STILL && dot(ang, ang) < TIP_STILL * TIP_STILL) {
+        settled += dt;
+        if (settled > TIP_SETTLE_S) righting = dt, rt_log("mastercycle: the bike is turned back onto its wheels");
+    } else {
+        settled = 0;
+    }
+    set_vec(c, FN_SET_ANGVEL, body, 1, w);
+}
+
 static void drive(Cpu *c, uint64_t actor) {
     static uint64_t last_ns, last_log;
     static int seated, logged_body;
@@ -370,10 +412,6 @@ static void drive(Cpu *c, uint64_t actor) {
     V3 pos = load3(actor + 0x2b4), right = v3(-r[0], -r[3], -r[6]), up = v3(r[1], r[4], r[7]), fwd = v3(r[2], r[5], r[8]);
     V3 vel = load3(body + 0xf8), ang = load3(body + 0x104);
     if (!finite3(pos) || !finite3(right) || !finite3(up) || !finite3(fwd) || !finite3(vel) || !finite3(ang)) return;
-    float fl = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z), rl = sqrtf(right.x * right.x + right.z * right.z);
-    if (fl < 0.05f || rl < 0.05f) return;   // standing on its nose or tail: left to the physics
-    V3 fwd_h = v3(fwd.x / fl, 0, fwd.z / fl), right_h = v3(right.x / rl, 0, right.z / rl);
-
     uint64_t player = player_actor();
     int on = 0, near = 0;
     if (player) {
@@ -383,6 +421,17 @@ static void drive(Cpu *c, uint64_t actor) {
              sz < SEAT_FRONT;
         near = finite3(d) && dot(d, d) < RIDE_NEAR * RIDE_NEAR;
     }
+    float fl = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z), rl = sqrtf(right.x * right.x + right.z * right.z);
+    if (up.y <= DRIVE_TILT || fl < 0.05f || rl < 0.05f) {
+        // tipped over (on its side, its nose or its tail): nobody rides it, its spin is damped, and once it lies
+        // still it is turned back onto its wheels
+        if (seated) seated = 0, rt_log("mastercycle: Link is off the bike (it tipped over)");
+        tipped(c, body, up, vel, ang, dt);
+        if (player) ride_pose(c, player, 0, 0, 0);
+        return;
+    }
+    righting = 0, settled = 0;
+    V3 fwd_h = v3(fwd.x / fl, 0, fwd.z / fl), right_h = v3(right.x / rl, 0, right.z / rl);
     if (on != seated) {
         seated = on;
         speed = dot(vel, fwd_h);
@@ -392,8 +441,7 @@ static void drive(Cpu *c, uint64_t actor) {
     uint64_t buttons = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     float steer = 0, yaw = 0;
-    int upright = up.y > DRIVE_TILT;
-    if (seated && upright) {
+    if (seated) {
         input_poll(&buttons, &lx, &ly, &rx, &ry);
         float actual = dot(vel, fwd_h);
         // held back for a while (a wall, a rock): the asked speed falls to the real one, so it does not shove on.
@@ -420,20 +468,22 @@ static void drive(Cpu *c, uint64_t actor) {
         // (the rise is speed * tan(pitch); speed * fwd.y * DRIVE_CLIMB covers it up to about 30 degrees)
         float up_max = fmaxf(DRIVE_UP_MAX, fabsf(speed) * (speed < 0 ? -fwd.y : fwd.y) * DRIVE_CLIMB);
         if (!steep) set_vec(c, FN_SET_LINVEL, body, 0, add(mul(fwd_h, speed), v3(0, fminf(vel.y, up_max), 0)));
-    } else if (seated) {
-        speed = dot(vel, fwd_h);
     }
-    // roll toward the lean the turn asks for, pitch kept, yaw from the stick while seated (else kept)
+    // The physics' own spin is changed one part at a time (setting the parts side by side would count a spin twice
+    // once two of the axes line up): the spin about world up is the stick's yaw while seated, else damped; the roll
+    // (about the bike's forward axis) is replaced by the pull toward the lean the turn asks for; the pitch (about its
+    // right axis) is kept but bounded.
     float lean = steer * DRIVE_LEAN * fminf(1.0f, fabsf(speed) / 10.0f);
     V3 want_up = add(v3(0, 1, 0), mul(right_h, tanf(lean)));
     want_up = mul(want_up, 1.0f / sqrtf(dot(want_up, want_up)));
     V3 err = cross(up, want_up);
-    float rk = upright ? dot(err, fwd) * DRIVE_ROLL_K : dot(err, fwd) >= 0 ? DRIVE_ROLL_MAX : -DRIVE_ROLL_MAX;
-    V3 roll = mul(fwd, fmaxf(-DRIVE_ROLL_MAX, fminf(DRIVE_ROLL_MAX, rk)));
-    float pr = dot(ang, right);
-    V3 pitch = mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)));
-    V3 turn = seated && upright ? v3(0, yaw, 0) : v3(0, ang.y * DRIVE_YAW_DAMP, 0);
-    set_vec(c, FN_SET_ANGVEL, body, 1, add(add(roll, pitch), turn));
+    V3 w = ang;
+    w.y = seated ? yaw : w.y * DRIVE_YAW_DAMP;
+    float rk = fmaxf(-DRIVE_ROLL_MAX, fminf(DRIVE_ROLL_MAX, dot(err, fwd) * DRIVE_ROLL_K));
+    w = add(w, mul(fwd, rk - dot(w, fwd)));
+    float pr = dot(w, right);
+    w = add(w, mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)) - pr));
+    set_vec(c, FN_SET_ANGVEL, body, 1, w);
     if (player) ride_pose(c, player, near, seated, dot(vel, fwd_h));
 
     if (seated && now - last_log > 2000000000ull) {
