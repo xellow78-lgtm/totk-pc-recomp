@@ -38,20 +38,23 @@
 // a time: a pick while it is on its way is refused; a pick while it is out sends that bike away (main+0x63baa8(actor,
 // 0), 1.2.1 main+0x83aa68, the call the plugin retires its remote bombs and Wolf Link with) and summons a new one.
 //
-// Riding (stage 2, the inline point at main+0x2daa20, the frame step, once a frame on the game's main thread): while
-// the bike exists, every frame keeps it upright (its roll pulled to the lean the steering asks for, its pitch left to
-// the ground but its spin bounded, its yaw spin damped while nobody rides it) and, while Link sits on its seat and it
-// stands less than 60 degrees over, drives it: ZL gas, ZR brake and reverse, the left stick steers; its climb speed is
+// Riding (the inline point at main+0x2daa20, the frame step, once a frame on the game's main thread): while the bike
+// exists, every frame keeps it upright (its roll pulled to the lean the steering asks for, its pitch left to the
+// ground but its spin bounded, its yaw spin damped while nobody rides it) and, while Link sits on its seat and it
+// stands less than 75 degrees over, drives it with BotW's buttons: A (or ZL) gas, B (or ZR) brake and reverse, the
+// left stick steers, B with the stick sideways while going fast drifts, the stick down while going pulls a wheelie,
+// L jumps, and the stick alone while stopped turns it on the spot (BOTW_* are BotW's own numbers, the rest chosen); its
+// climb speed is
 // capped to what the slope under it asks for, so a bump does not throw it, and past about 45 degrees nose up it gets
 // no throttle. A short loss of speed (a slope, snow) is driven through; held back for DRIVE_STALL_S (a wall), the
-// asked speed drops to the real one. Tipped more than 60 degrees (or on its nose or tail) nobody rides it, its spin
+// asked speed drops to the real one. Tipped more than 75 degrees (or on its nose or tail) nobody rides it, its spin
 // is damped so it comes to rest, and after lying still for a second it is turned back onto its wheels (tipped). Seated
 // means Link's position in the bike's frame lies on the saddle (SEAT_*). The bike's physics body is
 // [[[[actor+0x228]+0x50]+0x20]+0x150] (main+0xc3c734 returns the middle step: the plugin's Stasis reads it so,
 // plugin+0x690 and +0x700); its linear velocity sits at body+0xf8 and its angular velocity at body+0x104, written
 // through main+0x567750(body, &v) and main+0x25a1f0(body, &w) (1.2.1 main+0xacc874 and main+0xacc65c, which the
 // plugin's Stasis calls with zero vectors, plugin+0x1960; both compare the new vector with those fields first).
-// The numbers (DRIVE_*) are stage 2 placeholders; stage 3 takes BotW's handling.
+// Top speed, acceleration and turning (DRIVE_*) are chosen: BotW's come from its engine code, not its files.
 //
 // Link's pose: a Player animation sequence (AS/Player.root.asb, from the user's mods, outside this repository) with
 // the blackboard floats MasterCycleRide and MasterCycleSpeed in front of its VehicleDrive and VehicleRideon commands
@@ -130,13 +133,38 @@
 #define DRIVE_CLIMB_MAX 0.7f        // fwd.y above this (about 45 degrees nose up): no throttle, it rolls back
 #define DRIVE_STALL   0.5f          // moving below this share of the asked speed...
 #define DRIVE_STALL_S 0.4f          // ...for this many seconds: held back (a wall), the asked speed drops to the real one
-#define DRIVE_TILT    0.5f          // up.y below this (60 degrees over): tipped, see tipped()
+#define DRIVE_TILT    0.2588f       // up.y below this (75 degrees over, BotW's FallOverThresholdAngle): tipped()
 #define DRIVE_YAW_DAMP 0.85f        // per frame while nobody rides it
 #define TIP_DAMP      0.9f          // per frame: a tipped bike's spin
 #define TIP_STILL     1.5f          // m/s and rad/s: below both a tipped bike counts as lying still
 #define TIP_SETTLE_S  1.0f          // s lying still before it is turned back up
 #define TIP_RIGHT     2.5f          // rad/s: the turn back up
 #define TIP_RIGHT_S   1.5f          // s: the longest one try lasts
+// BotW's handling, from its Master Cycle files (Actor/GeneralParamList/GameROMMotorcycle.bgparamlist, object
+// Motorcycle, and the MotorcycleRiddenByPlayer action of Actor/AIProgram/GameROMMotorcycle.baiprog, BotW 1.6.0):
+#define BOTW_DRIFT_ALLOW_V  12.5f   // DriftAllowSpeedKPH 45: a drift starts above this (m/s)...
+#define BOTW_DRIFT_ALLOW_ST 0.6f    // ...with the stick this far over (DriftAllowSteerRate)
+#define BOTW_DRIFT_ABORT_V  8.333f  // DriftAbortSpeedKPH 30: it ends below this (m/s)...
+#define BOTW_DRIFT_ABORT_ST 0.1f    // ...or with the stick back under this (DriftAbortSteerRate)
+#define BOTW_DRIFT_SPEED    0.75f   // DriftSpeedRate: the speed a drift keeps
+#define BOTW_WHEELIE_RANGE  20.0f   // PermitManualWheelieAngleRange: degrees of pitch within which a wheelie may start
+#define BOTW_WHEELIE_S      2.5f    // ManualWheelieLastSec
+#define BOTW_WHEELIE_RISE   90.0f   // ManualWheelieRiseDegDelta 3 per frame at BotW's 30 frames a second (deg/s)
+#define BOTW_WHEELIE_COOL_S 1.0f    // ManualControlProhibitSecAfterWheelie
+#define BOTW_JUMP_INTERVAL  0.35f   // JumpIntervalSec
+// Not in BotW's files (its engine code decides them); chosen here:
+#define DRIFT_TURN    1.8f          // a drift turns this much faster than a ride...
+#define DRIFT_GRIP    3.0f          // ...while its travel follows its nose at this rate (1/s), so the rear slides out
+#define WHEELIE_DEG   25.0f         // the nose-up angle a wheelie holds
+#define JUMP_UP       6.0f          // m/s straight up a jump gives (about 1.8 m)
+#define SPIN_TURN     2.5f          // rad/s: the turn on the spot while stopped
+#define GROUND_SPREAD 0.6f          // m/s: vertical speed this steady over GROUND_S counts as on the ground
+#define GROUND_S      0.15f
+// BotW's buttons (A gas, B brake, B and the stick sideways while going: drift, the stick down while going: wheelie,
+// L jump); ZL and ZR still work as gas and brake
+#define BUTTON_A      (1ull << 0)
+#define BUTTON_B      (1ull << 1)
+#define BUTTON_L      (1ull << 6)
 #define BUTTON_ZL     (1ull << 8)
 #define BUTTON_ZR     (1ull << 9)
 
@@ -395,6 +423,10 @@ static void drive(Cpu *c, uint64_t actor) {
     static uint64_t last_ns, last_log;
     static int seated, logged_body;
     static float speed, stall;
+    static int drifting, wheelie;
+    static float wheelie_t, wheelie_cool, jump_cool, jump_t, vy_lo, vy_hi, vy_t, wheelie_pitch;
+    static uint64_t prev_buttons;
+    static V3 travel;   // a drift's travel direction (horizontal, unit)
     uint64_t now = plat_now_ns();
     float dt = last_ns ? (float)((now - last_ns) * 1e-9) : 1.0f / 60;
     last_ns = now;
@@ -441,8 +473,21 @@ static void drive(Cpu *c, uint64_t actor) {
     uint64_t buttons = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     float steer = 0, yaw = 0;
+    // on the ground: its vertical speed has stayed within GROUND_SPREAD for GROUND_S (in the air gravity changes it
+    // by 1.5 m/s in that time)
+    vy_t += dt;
+    if (vel.y < vy_lo) vy_lo = vel.y;
+    if (vel.y > vy_hi) vy_hi = vel.y;
+    static int grounded;
+    if (vy_t >= GROUND_S) grounded = vy_hi - vy_lo < GROUND_SPREAD, vy_lo = vy_hi = vel.y, vy_t = 0;
+    if (wheelie_cool > 0) wheelie_cool -= dt;
+    if (jump_cool > 0) jump_cool -= dt;
+    jump_t += dt;
+    if (!seated) drifting = 0, wheelie = 0;
     if (seated) {
         input_poll(&buttons, &lx, &ly, &rx, &ry);
+        uint64_t gas = buttons & (BUTTON_A | BUTTON_ZL), brake = buttons & (BUTTON_B | BUTTON_ZR);
+        float stick_down = -ly / 32767.0f;
         float actual = dot(vel, fwd_h);
         // held back for a while (a wall, a rock): the asked speed falls to the real one, so it does not shove on.
         // Short losses (a slope's first metres, snow, a bump) leave it alone.
@@ -452,28 +497,66 @@ static void drive(Cpu *c, uint64_t actor) {
         // nose up past DRIVE_CLIMB_MAX in its direction of travel: no throttle, left to the physics (it rolls back)
         int steep = fwd.y * (speed < 0 ? -1.f : 1.f) > DRIVE_CLIMB_MAX;
         if (steep) speed = actual;
-        else if (buttons & BUTTON_ZL) speed += DRIVE_ACCEL * dt;
-        else if (buttons & BUTTON_ZR) speed -= DRIVE_BRAKE * dt;
+        steer = lx / 32767.0f;   // right positive
+        // drift (BotW: B and the stick sideways while going fast): starts above BOTW_DRIFT_ALLOW_V with the stick past
+        // BOTW_DRIFT_ALLOW_ST, ends below BOTW_DRIFT_ABORT_V, with the stick back or B let go
+        if (!drifting && gas && brake && speed > BOTW_DRIFT_ALLOW_V && fabsf(steer) > BOTW_DRIFT_ALLOW_ST && grounded) {
+            drifting = 1, travel = fwd_h;
+            rt_log("mastercycle: drift at %.1f m/s", speed);
+        } else if (drifting && (!brake || speed < BOTW_DRIFT_ABORT_V || fabsf(steer) < BOTW_DRIFT_ABORT_ST)) {
+            drifting = 0;
+        }
+        if (steep) ;
+        else if (drifting) speed += (fminf(drive_vmax * BOTW_DRIFT_SPEED, speed) - speed) * fminf(1.0f, 2.0f * dt);
+        else if (gas && !brake) speed += DRIVE_ACCEL * dt;
+        else if (brake) speed -= DRIVE_BRAKE * dt;
         else speed -= (speed > 0 ? 1.f : -1.f) * fminf(fabsf(speed), DRIVE_COAST * dt);
         if (speed > drive_vmax) speed = drive_vmax;
         if (speed < -DRIVE_VREV) speed = -DRIVE_VREV;
-        steer = lx / 32767.0f;   // right positive
         // the sign of the yaw (about +y) that swings the nose toward the bike's right
         float toward_right = dot(v3(fwd_h.z, 0, -fwd_h.x), right_h) >= 0 ? 1.f : -1.f;
         float grip = fminf(1.0f, fabsf(speed) / 3.0f);
         yaw = steer * DRIVE_TURN * grip * (speed < 0 ? -1.f : 1.f) * toward_right;
+        if (drifting) yaw *= DRIFT_TURN;
+        // turn on the spot while stopped, no gas or brake (BotW's spin turn)
+        if (fabsf(actual) < 1.0f && !gas && !brake && fabsf(steer) > 0.5f) yaw = steer * SPIN_TURN * toward_right;
+        // wheelie (BotW: the stick down while going): starts with the bike within BOTW_WHEELIE_RANGE of level, lasts
+        // while held up to BOTW_WHEELIE_S, then none for BOTW_WHEELIE_COOL_S
+        float pitch_deg = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y))) * 57.29578f;
+        if (!wheelie && gas && stick_down > 0.7f && speed > 3.0f && grounded && wheelie_cool <= 0 &&
+            fabsf(pitch_deg) < BOTW_WHEELIE_RANGE) {
+            wheelie = 1, wheelie_t = 0, wheelie_pitch = pitch_deg;
+            rt_log("mastercycle: wheelie at %.1f m/s", speed);
+        } else if (wheelie && (stick_down < 0.4f || !gas || (wheelie_t += dt) > BOTW_WHEELIE_S)) {
+            wheelie = 0, wheelie_cool = BOTW_WHEELIE_COOL_S;
+        }
+        // jump (BotW: L) from the ground, BOTW_JUMP_INTERVAL apart
+        if ((buttons & BUTTON_L) && !(prev_buttons & BUTTON_L) && grounded && jump_cool <= 0) {
+            jump_cool = BOTW_JUMP_INTERVAL, jump_t = 0, grounded = 0;
+            rt_log("mastercycle: jump at %.1f m/s", speed);
+        }
         // The climb the game's physics gave it is kept up to the cap; on a slope the cap is the rise the bike's pitch
         // (it lies on the ground) asks for at this speed, so it climbs the hill instead of the ground eating its speed.
         // The cap only limits the physics' own vertical speed and adds none, so off a ramp it still falls.
         // (the rise is speed * tan(pitch); speed * fwd.y * DRIVE_CLIMB covers it up to about 30 degrees)
         float up_max = fmaxf(DRIVE_UP_MAX, fabsf(speed) * (speed < 0 ? -fwd.y : fwd.y) * DRIVE_CLIMB);
-        if (!steep) set_vec(c, FN_SET_LINVEL, body, 0, add(mul(fwd_h, speed), v3(0, fminf(vel.y, up_max), 0)));
+        float vy = jump_t == 0 ? JUMP_UP : jump_t < 0.8f ? vel.y : fminf(vel.y, up_max);   // a jump is not capped
+        // a drift's travel turns toward the nose at DRIFT_GRIP only, so the bike slides with its rear out
+        V3 dir = fwd_h;
+        if (drifting) {
+            V3 t = add(travel, mul(sub(fwd_h, travel), fminf(1.0f, DRIFT_GRIP * dt)));
+            float tl = sqrtf(t.x * t.x + t.z * t.z);
+            if (tl > 0.01f) travel = v3(t.x / tl, 0, t.z / tl);
+            dir = travel;
+        }
+        if (!steep) set_vec(c, FN_SET_LINVEL, body, 0, add(mul(dir, speed), v3(0, vy, 0)));
+        prev_buttons = buttons;
     }
     // The physics' own spin is changed one part at a time (setting the parts side by side would count a spin twice
     // once two of the axes line up): the spin about world up is the stick's yaw while seated, else damped; the roll
     // (about the bike's forward axis) is replaced by the pull toward the lean the turn asks for; the pitch (about its
     // right axis) is kept but bounded.
-    float lean = steer * DRIVE_LEAN * fminf(1.0f, fabsf(speed) / 10.0f);
+    float lean = steer * DRIVE_LEAN * (drifting ? 1.5f : 1.0f) * fminf(1.0f, fabsf(speed) / 10.0f);
     V3 want_up = add(v3(0, 1, 0), mul(right_h, tanf(lean)));
     want_up = mul(want_up, 1.0f / sqrtf(dot(want_up, want_up)));
     V3 err = cross(up, want_up);
@@ -482,7 +565,15 @@ static void drive(Cpu *c, uint64_t actor) {
     float rk = fmaxf(-DRIVE_ROLL_MAX, fminf(DRIVE_ROLL_MAX, dot(err, fwd) * DRIVE_ROLL_K));
     w = add(w, mul(fwd, rk - dot(w, fwd)));
     float pr = dot(w, right);
-    w = add(w, mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)) - pr));
+    if (wheelie) {
+        // nose up to WHEELIE_DEG above where it started, turning at BOTW_WHEELIE_RISE at most (a spin about the
+        // bike's right axis lifts its nose: right x fwd = up, the axes being right, up, forward)
+        float now_deg = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y))) * 57.29578f;
+        float want = fmaxf(-BOTW_WHEELIE_RISE, fminf(BOTW_WHEELIE_RISE, (wheelie_pitch + WHEELIE_DEG - now_deg) * 8.0f));
+        w = add(w, mul(right, want / 57.29578f - pr));
+    } else {
+        w = add(w, mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)) - pr));
+    }
     set_vec(c, FN_SET_ANGVEL, body, 1, w);
     if (player) ride_pose(c, player, near, seated, dot(vel, fwd_h));
 
