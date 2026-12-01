@@ -49,6 +49,15 @@
 // plugin's Stasis calls with zero vectors, plugin+0x1960; both compare the new vector with those fields first).
 // The numbers (DRIVE_*) are stage 2 placeholders; stage 3 takes BotW's handling.
 //
+// Link's pose: a Player animation sequence (AS/Player.root.asb, from the user's mods, outside this repository) with
+// the blackboard floats MasterCycleRide and MasterCycleSpeed in front of its VehicleDrive and VehicleRideon commands
+// plays BotW's motorcycle clips when MasterCycleRide is 1 and the game's own poses at 0. While the bike exists
+// and Link stands within RIDE_NEAR metres of it, every frame sets MasterCycleRide to 1 and MasterCycleSpeed to the
+// bike's forward speed (0 when he is off the saddle); otherwise MasterCycleRide goes back to 0. The floats are set as
+// the game sets Link's own (main+0x84bad4, "Stress"): the blackboard is [AS+0x40], AS =
+// [[[[actor+0x228]+0x40]+0x18]+0x18], and its vtable slot 0xa8 (main+0x29390f0 for this class) takes (blackboard,
+// &name pointer, s0 = value) and looks the name up, so a sequence without the floats leaves them unset and harmless.
+//
 // TOTK_MASTER_CYCLE=0: no wedge. TOTK_MASTER_CYCLE_ACTOR=<name>: the wedge summons that actor instead (no riding).
 // TOTK_MASTER_CYCLE_DRIVE=0: the bike is summoned but not driven or held upright. TOTK_MASTER_CYCLE_SPEED=<m/s>:
 // its top speed (5 to 60).
@@ -90,6 +99,9 @@
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
 #define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
 #define PENDING_NS    15000000000ull   // a request that has not finished by then is given up
+#define BB_SET_FLOAT  0xa8          // the AS blackboard's vtable slot: (bb, &name, s0)
+#define MAIN_TEXT_END 0x2bb9c00     // main, 1.4.3: the end of .text (a vtable entry outside it is not called)
+#define RIDE_NEAR     3.0f          // metres from the bike's origin within which Link's riding poses are the bike's
 
 // Seated: Link's position in the bike's frame (right, up, forward from the bike's origin), metres.
 #define SEAT_SIDE     0.45f
@@ -130,6 +142,8 @@ typedef struct {
     uint64_t holder[2];           // {actor name, 0}
     uint8_t handle[0x40];         // the spawn request handle
     float vec[2][4];              // the velocities handed to the body setters
+    uint64_t bb_name[2];          // the blackboard names' pointers (the setter takes &pointer)
+    char ride_name[24], speed_name[24];
 } Block;
 static Block *blk;   // guest-visible (mem_kernel_alloc)
 
@@ -277,6 +291,58 @@ static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
     rt_call(c, MOD_MAIN_BASE + fn, 2, body, guest(p));
 }
 
+// Link's animation sequence component (AS), else 0.
+static uint64_t player_as(uint64_t player) {
+    static const uint32_t step[] = {0x228, 0x40, 0x18, 0x18};
+    uint64_t a = player;
+    for (unsigned i = 0; i < sizeof step / sizeof *step; i++) {
+        if (!a || !mem_guest_readable(a + step[i], 8)) return 0;
+        a = u64_at(a + step[i]);
+        if (!a || (a & 7)) return 0;
+    }
+    return mem_guest_readable(a, 0x50) ? a : 0;
+}
+
+// The name of the command the AS plays in its first slot (main+0x2ad40c(as, 0) without the call), else "".
+static const char *as_command(uint64_t as) {
+    if (!as || *(volatile int32_t *)(uintptr_t)(as + 0x18) <= 0) return "";
+    uint64_t arr = u64_at(as + 0x20), e = arr && mem_guest_readable(arr, 8) ? u64_at(arr) : 0;
+    uint64_t name = e && mem_guest_readable(e + 0x10, 8) ? u64_at(e + 0x10) : 0;
+    if (!name || !mem_guest_readable(name, 1)) return "";
+    const char *n = (const char *)(uintptr_t)name;
+    return memchr(n, 0, 64) ? n : "";
+}
+
+// Sets a float on the AS's blackboard (which = 0 MasterCycleRide, 1 MasterCycleSpeed).
+static void bb_float(Cpu *c, uint64_t as, int which, float v) {
+    uint64_t bb = as && mem_guest_readable(as + 0x40, 8) ? u64_at(as + 0x40) : 0;
+    if (!bb || (bb & 7) || !mem_guest_readable(bb, 0xe0)) return;
+    uint64_t vt = u64_at(bb), fn = vt && mem_guest_readable(vt + BB_SET_FLOAT, 8) ? u64_at(vt + BB_SET_FLOAT) : 0;
+    if (fn < MOD_MAIN_BASE || fn >= MOD_MAIN_BASE + MAIN_TEXT_END || (fn & 3)) return;
+    c->v[0] = 0;
+    memcpy(&c->v[0], &v, sizeof v);
+    rt_call(c, fn, 2, bb, guest(&blk->bb_name[which]));
+}
+
+// Link's riding poses: MasterCycleRide 1 near the bike, MasterCycleSpeed the speed while seated; 0 once he leaves.
+static void ride_pose(Cpu *c, uint64_t player, int near, int seated, float speed) {
+    static int was;
+    static char last_cmd[48];
+    uint64_t as = player_as(player);
+    if (!as) return;
+    if (near || was) {
+        bb_float(c, as, 0, near ? 1.0f : 0.0f);
+        bb_float(c, as, 1, seated ? fabsf(speed) : 0.0f);
+    }
+    if (near != was) rt_log("mastercycle: Link's bike poses %s", near ? "on" : "off");
+    was = near;
+    const char *cmd = as_command(as);
+    if (near && strncmp(cmd, last_cmd, sizeof last_cmd - 1)) {
+        strncpy(last_cmd, cmd, sizeof last_cmd - 1);
+        rt_log("mastercycle: Link's animation command: %s", *cmd ? cmd : "(none)");
+    }
+}
+
 static void drive(Cpu *c, uint64_t actor) {
     static uint64_t last_ns, last_log;
     static int seated, logged_body;
@@ -303,12 +369,13 @@ static void drive(Cpu *c, uint64_t actor) {
     V3 fwd_h = v3(fwd.x / fl, 0, fwd.z / fl), right_h = v3(right.x / rl, 0, right.z / rl);
 
     uint64_t player = player_actor();
-    int on = 0;
+    int on = 0, near = 0;
     if (player) {
         V3 d = sub(load3(player + 0x2b4), pos);
         float sx = dot(d, right), sy = dot(d, up), sz = dot(d, fwd);
         on = finite3(d) && fabsf(sx) < SEAT_SIDE && sy > SEAT_UP_MIN && sy < SEAT_UP_MAX && sz > SEAT_BACK &&
              sz < SEAT_FRONT;
+        near = finite3(d) && dot(d, d) < RIDE_NEAR * RIDE_NEAR;
     }
     if (on != seated) {
         seated = on;
@@ -349,6 +416,7 @@ static void drive(Cpu *c, uint64_t actor) {
     V3 pitch = mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)));
     V3 turn = seated && upright ? v3(0, yaw, 0) : v3(0, ang.y * DRIVE_YAW_DAMP, 0);
     set_vec(c, FN_SET_ANGVEL, body, 1, add(add(roll, pitch), turn));
+    if (player) ride_pose(c, player, near, seated, dot(vel, fwd_h));
 
     if (seated && now - last_log > 2000000000ull) {
         last_log = now;
@@ -376,6 +444,8 @@ static void frame_step(Cpu *c) {
         uint64_t actor = bike_actor();
         if (!actor) {
             rt_log("mastercycle: the bike is gone");
+            uint64_t player = player_actor();
+            if (player) ride_pose(c, player, 0, 0, 0);
             rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);   // as the plugin's Wolf Link, +0x69234
             handle_reset();
         } else if (!strcmp(blk->name, "MasterCycleZero")) {
@@ -412,6 +482,9 @@ void mastercycle_attach(void) {
         const char *actor = cfg_get("TOTK_MASTER_CYCLE_ACTOR");
         if (!actor || !*actor || strlen(actor) >= sizeof blk->name) actor = "MasterCycleZero";
         strcpy(blk->name, actor);
+        strcpy(blk->ride_name, "MasterCycleRide");
+        strcpy(blk->speed_name, "MasterCycleSpeed");
+        blk->bb_name[0] = guest(blk->ride_name), blk->bb_name[1] = guest(blk->speed_name);
         const char *cap = "Master Cycle Zero";
         for (int k = 0; cap[k]; k++) blk->caption[k] = (uint8_t)cap[k];
         blk->provider[0] = 0;
