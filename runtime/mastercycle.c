@@ -527,8 +527,9 @@ static void drive(Cpu *c, uint64_t actor) {
         V3 at = add(add(pos, mul(up, SADDLE_UP)), mul(fwd, SADDLE_FWD));
         static uint64_t pin_log;
         if (now - pin_log > 2000000000ull) {
-            V3 was = load3(player + 0x2b4);
-            rt_log("mastercycle: Link %.2f m from the saddle before it is set", sqrtf(dot(sub(was, at), sub(was, at))));
+            V3 was = load3(player + 0x2b4), rel = sub(was, pos);
+            rt_log("mastercycle: Link %.2f m from the saddle; in the bike's frame side %.2f up %.2f forward %.2f",
+                   sqrtf(dot(sub(was, at), sub(was, at))), dot(rel, right), dot(rel, up), dot(rel, fwd));
             pin_log = now;
         }
         float *lp = (float *)(uintptr_t)(player + 0x2b4), *lr = (float *)(uintptr_t)(player + 0x2c0);
