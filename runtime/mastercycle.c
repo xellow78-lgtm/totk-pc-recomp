@@ -273,6 +273,9 @@ typedef struct {
     float vec[2][4];              // the velocities handed to the body setters
     uint64_t bb_name[3];          // the blackboard names' pointers (the setter takes &pointer)
     char ride_name[24], speed_name[24], trick_name[24];
+    uint64_t fx_holder[2];        // the effect actor's {name, 0}
+    uint8_t fx_handle[0x40];      // and its spawn request handle
+    char fx_name[48];
 } Block;
 static Block *blk;   // guest-visible (mem_kernel_alloc)
 
@@ -335,6 +338,85 @@ static uint64_t bike_actor(void) {
     return st - 7 < 5 ? 0 : actor;
 }
 
+// ---- The summon's effect: an effect locator actor (one that only shows its effect) is made where the bike appears
+// and where it goes, through the same actor creator, and sent away FX_LIFE_NS later. BotW Abilities ships such actors
+// for its own summons with their effects in its private effect bank; TOTK_MASTER_CYCLE_FX_ARRIVE and
+// TOTK_MASTER_CYCLE_FX_LEAVE name the two (defaults: its Wolf Link's; "none": no effect). One at a time: a new one
+// sends the last away.
+#define FX_LIFE_NS 4000000000ull
+enum { FX_NONE, FX_PENDING, FX_OUT };
+static int fx_state;
+static uint64_t fx_since;
+static char fx_arrive[48] = "EftLoc_BotwWolfArrive", fx_leave[48] = "EftLoc_BotwWolfLeave";
+static float bike_at[3];   // where the bike was last seen (drive)
+
+static uint64_t fx_actor(void) {
+    int32_t id = *(int32_t *)(blk->fx_handle + 0x18);
+    if (id == -1) return 0;
+    uint64_t rec = u64_at(guest(blk->fx_handle) + 0x10);
+    if (!rec || (rec & 7) || !mem_guest_readable(rec + 0x40, 0x10)) return 0;
+    if (*(volatile int32_t *)(uintptr_t)(rec + 0x48) != id) return 0;
+    uint64_t actor = u64_at(rec + 0x40);
+    if (!actor || (actor & 7) || !mem_guest_readable(actor, 0x300)) return 0;
+    uint32_t st = *(volatile uint32_t *)(uintptr_t)(actor + 0x24);
+    return st - 7 < 5 ? 0 : actor;
+}
+
+static void fx_end(Cpu *c) {
+    if (fx_state == FX_OUT) {
+        uint64_t a = fx_actor();
+        if (a) rt_call(c, MOD_MAIN_BASE + FN_ACTOR_RETIRE, 2, a, (uint64_t)0);
+        rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->fx_handle) + 8);
+    }
+    memset(blk->fx_handle, 0, sizeof blk->fx_handle);
+    *(int32_t *)(blk->fx_handle + 0x18) = -1;
+    fx_state = FX_NONE;
+}
+
+static void fx_show(Cpu *c, const char *name, const float at[3]) {
+    if (!blk || !*name || !strcmp(name, "none") || fx_state == FX_PENDING) return;
+    if (!isfinite(at[0]) || !isfinite(at[1]) || !isfinite(at[2])) return;
+    uint64_t slot = MOD_MAIN_BASE + SPAWN_INST, inst = mem_guest_readable(slot, 8) ? u64_at(slot) : 0;
+    if (!inst || (inst & 7) || !mem_guest_readable(inst, 0x100)) return;
+    fx_end(c);
+    snprintf(blk->fx_name, sizeof blk->fx_name, "%s", name);
+    blk->fx_holder[0] = guest(blk->fx_name), blk->fx_holder[1] = 0;
+    uint64_t sp0 = c->sp, frame = (sp0 - 0x200) & ~0xfull;
+    uint8_t *f = (uint8_t *)(uintptr_t)frame;
+    memset(f, 0, 0x100);
+    *(uint64_t *)(f + 0x08) = frame + 0x50;   // as the bike's request (host_pick): the result's place
+    float *pf = (float *)(f + 0x60);
+    pf[0] = at[0], pf[1] = at[1], pf[2] = at[2];
+    pf[3] = pf[7] = pf[11] = 1.0f;            // no rotation
+    pf[12] = pf[13] = pf[14] = 1.0f;
+    *(uint64_t *)(f + 0x60 + 0x40) = guest(blk->empty);
+    f[0x60 + 0x90] = 7;
+    c->sp = frame;
+    uint64_t r = rt_call(c, MOD_MAIN_BASE + SPAWN_FN, 8, inst, guest(blk->fx_holder), frame + 0x60,
+                         guest(blk->fx_handle), (uint64_t)1, (uint64_t)0, (uint64_t)0, (uint64_t)0);
+    c->sp = sp0;
+    if (r & 1) fx_state = FX_PENDING, fx_since = plat_now_ns();
+    rt_log("mastercycle: effect %s at %.1f %.1f %.1f, accepted %u, result %u", name, at[0], at[1], at[2],
+           (unsigned)(r & 0xff), *(uint32_t *)(f + 0x50));
+}
+
+// Once a frame: the effect's request is taken once it is done, and the actor is sent away when its time is up.
+static void fx_step(Cpu *c) {
+    if (fx_state == FX_PENDING) {
+        if (rt_call(c, MOD_MAIN_BASE + FN_REQ_DONE, 1, guest(blk->fx_handle)) & 1) {
+            rt_call(c, MOD_MAIN_BASE + FN_REQ_TAKE, 4, guest(blk->fx_handle), guest(blk->fx_handle) + 8, (uint64_t)1,
+                    (uint64_t)0);
+            if (*(int32_t *)(blk->fx_handle + 0x18) == -1) fx_state = FX_NONE, rt_log("mastercycle: the effect was not made");
+            else fx_state = FX_OUT, fx_since = plat_now_ns();
+        } else if (plat_now_ns() - fx_since > FX_LIFE_NS) {
+            fx_state = FX_NONE;
+            fx_end(c);
+        }
+    } else if (fx_state == FX_OUT && plat_now_ns() - fx_since > FX_LIFE_NS) {
+        fx_end(c);
+    }
+}
+
 static void host_pick(Cpu *c) {
     static uint64_t picks;
     if ((uint32_t)c->x[0] != BIKE_WEDGE) return;
@@ -350,6 +432,7 @@ static void host_pick(Cpu *c) {
         if (old) rt_call(c, MOD_MAIN_BASE + FN_ACTOR_RETIRE, 2, old, (uint64_t)0);
         rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);
         handle_reset();
+        if (old) fx_show(c, fx_leave, (const float *)(uintptr_t)(old + 0x2b4));
         rt_log("mastercycle: summon %llu: the bike out (%#llx) is sent away for a new one", (unsigned long long)n,
                (unsigned long long)old);
     }
@@ -837,6 +920,7 @@ static void drive(Cpu *c, uint64_t actor) {
     const float *r = (const float *)(uintptr_t)(actor + 0x2c0);
     V3 pos = load3(actor + 0x2b4), right = v3(-r[0], -r[3], -r[6]), up = v3(r[1], r[4], r[7]), fwd = v3(r[2], r[5], r[8]);
     V3 vel = load3(body + 0xf8), ang = load3(body + 0x104);
+    bike_at[0] = pos.x, bike_at[1] = pos.y, bike_at[2] = pos.z;
     // the world stands still (the map, a cutscene's pause): the body keeps its speed but the bike does not move
     static V3 last_pos;
     static int still, frozen;
@@ -1143,8 +1227,13 @@ static void drive(Cpu *c, uint64_t actor) {
 }
 
 static void frame_step(Cpu *c) {
-    if (!blk || bike_state == BIKE_NONE) return;
+    if (!blk || (bike_state == BIKE_NONE && fx_state == FX_NONE)) return;
     Cpu saved = *c;   // an inline point: the game's registers come back as they were
+    fx_step(c);
+    if (bike_state == BIKE_NONE) {
+        *c = saved;
+        return;
+    }
     if (bike_state == BIKE_PENDING) {
         if (rt_call(c, MOD_MAIN_BASE + FN_REQ_DONE, 1, guest(blk->handle)) & 1) {
             uint64_t took = rt_call(c, MOD_MAIN_BASE + FN_REQ_TAKE, 4, guest(blk->handle), guest(blk->handle) + 8,
@@ -1152,7 +1241,11 @@ static void frame_step(Cpu *c) {
             int32_t id = *(int32_t *)(blk->handle + 0x18);
             rt_log("mastercycle: the bike is out (taken %u, id %d)", (unsigned)took, id);
             if (id == -1) handle_reset();
-            else bike_state = BIKE_LINKED, snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
+            else {
+                bike_state = BIKE_LINKED, snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
+                uint64_t made = bike_actor();
+                if (made) fx_show(c, fx_arrive, (const float *)(uintptr_t)(made + 0x2b4));
+            }
         } else if (plat_now_ns() - pending_since > PENDING_NS) {
             rt_log("mastercycle: the summon did not finish in %llu s; given up", PENDING_NS / 1000000000ull);
             handle_reset();
@@ -1163,6 +1256,7 @@ static void frame_step(Cpu *c) {
             rt_log("mastercycle: the bike is gone");
             snd_ride(0, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
             snd_shot("Motorcycle_Disappear", 1.0f, 1.0f);
+            fx_show(c, fx_leave, bike_at);
             uint64_t player = player_actor();
             if (player) ride_pose(c, player, 0, 0, 0, 0);
             rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);   // as the plugin's Wolf Link, +0x69234
@@ -1224,6 +1318,9 @@ void mastercycle_attach(void) {
         const char *bat = cfg_get("TOTK_MASTER_CYCLE_BATTERY");
         if (bat && !strcmp(bat, "0")) battery_s = 0;
         else if (bat && atof(bat) >= 30 && atof(bat) <= 3600) battery_s = (float)atof(bat);
+        const char *fa = cfg_get("TOTK_MASTER_CYCLE_FX_ARRIVE"), *fl = cfg_get("TOTK_MASTER_CYCLE_FX_LEAVE");
+        if (fa && strlen(fa) < sizeof fx_arrive) strcpy(fx_arrive, fa);
+        if (fl && strlen(fl) < sizeof fx_leave) strcpy(fx_leave, fl);
         const char *pin = cfg_get("TOTK_MASTER_CYCLE_PIN");
         if (pin && !strcmp(pin, "1")) pin_link = 1;
         const char *d = cfg_get("TOTK_MASTER_CYCLE_DRIVE");
