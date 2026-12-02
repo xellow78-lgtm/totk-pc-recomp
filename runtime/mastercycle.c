@@ -478,7 +478,14 @@ static void model_warp(uint64_t actor, float amount) {
     *(volatile uint32_t *)(uintptr_t)(part + 0xac) |= 0x20000000;
 }
 #define LINK_WARP_HINT 0.004f
-static int warp_test;         // TOTK_MASTER_CYCLE_WARP_TEST (1, 2)
+static int link_warp = 1;     // TOTK_MASTER_CYCLE_WARP_LINK (0: Link's model is left alone, and the bike only fades)
+static int link_hint;         // Link's model has the hint now
+// Takes the hint off Link's model again (the bike went away while it came out of its warp).
+static void link_hint_clear(void) {
+    uint64_t pl = link_hint ? player_actor() : 0;
+    if (pl) model_warp(pl, 0.0f);
+    link_hint = 0;
+}
 static uint64_t fade_since;   // a made bike that is to fade in: since when it was made, else 0
 static uint64_t fade_from;    // its fade's start (the first frame its model was there), 0 before
 
@@ -530,6 +537,7 @@ static void host_pick(Cpu *c) {
         rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);
         handle_reset();
         // (no leave effect here: one effect at a time, and it is the new bike's warp)
+        link_hint_clear();
         rt_log("mastercycle: summon %llu: the bike out (%#llx) is sent away for a new one", (unsigned long long)n,
                (unsigned long long)old);
     }
@@ -1365,6 +1373,7 @@ static void frame_step(Cpu *c) {
         uint64_t actor = bike_actor();
         if (!actor) {
             rt_log("mastercycle: the bike is gone");
+            link_hint_clear(), fade_since = fade_from = 0;
             snd_ride(0, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
             snd_shot("Motorcycle_Disappear", 1.0f, 1.0f);
             fx_show(c, fx_leave, bike_at);
@@ -1379,16 +1388,13 @@ static void frame_step(Cpu *c) {
                 float w = fade_from ? fmaxf(0.0f, 1.0f - (float)(now - fade_from) / (float)WARP_IN_NS) : 1.0f;
                 if (model_alpha(c, actor, a)) {
                     model_warp(actor, w);
-                    // The bike showed the warp only in the run where Link's own model had a warp amount too
-                    // (TOTK_MASTER_CYCLE_WARP_TEST=1: the same amount as the bike's, three times as slowly, and
-                    // both dissolved). TOTK_MASTER_CYCLE_WARP_TEST=2 asks whether Link's amount only has to be
-                    // above zero: he gets LINK_WARP_HINT while the bike comes out of its warp, then 0.
-                    if (warp_test) {
+                    // The game shows the warp look only while Link's own model has a warp amount above zero
+                    // (seen in play: the bike alone never showed it, with Link's it did), so he gets
+                    // LINK_WARP_HINT, too little to see on him, while the bike comes out of its warp.
+                    if (link_warp) {
                         uint64_t pl = player_actor();
-                        float t = (float)(now - (fade_from ? fade_from : now)) / (float)(3 * WARP_IN_NS);
-                        if (pl && warp_test == 1) model_warp(pl, fmaxf(0.0f, 1.0f - t));
-                        if (pl && warp_test == 2) model_warp(pl, w > 0.0f ? LINK_WARP_HINT : 0.0f);
-                        if (warp_test == 1 && t < 1.0f) w = fmaxf(w, 0.001f);   // runs until Link is whole again
+                        if (pl) model_warp(pl, w > 0.0f ? LINK_WARP_HINT : 0.0f);
+                        link_hint = w > 0.0f;
                     }
                     if (!fade_from) {
                         fade_from = now;
@@ -1472,9 +1478,8 @@ void mastercycle_attach(void) {
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
             rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt); no riding", FRAME_STEP);
-        const char *wt = cfg_get("TOTK_MASTER_CYCLE_WARP_TEST");
-        warp_test = wt && (*wt == '1' || *wt == '2') ? *wt - '0' : 0;
-        if (warp_test) rt_log("mastercycle: warp test on (Link's model takes the warp amount with the bike's)");
+        const char *wt = cfg_get("TOTK_MASTER_CYCLE_WARP_LINK");
+        link_warp = !(wt && *wt == '0');
         const char *fight = cfg_get("TOTK_MASTER_CYCLE_FIGHT");
         if (fight && !strcmp(fight, "1")) {
             if (rt_inline_host(FIGHT_MOUNT, fight_mount))
