@@ -271,8 +271,9 @@ typedef struct {
     uint64_t holder[2];           // {actor name, 0}
     uint8_t handle[0x40];         // the spawn request handle
     float vec[2][4];              // the velocities handed to the body setters
-    uint64_t bb_name[3];          // the blackboard names' pointers (the setter takes &pointer)
+    uint64_t bb_name[6];          // the blackboard names' pointers (the setter takes &pointer)
     char ride_name[24], speed_name[24], trick_name[24];
+    char wheel_name[24], steerl_name[24], steerr_name[24];   // the bike's own: WheelRate, SteerL, SteerR
     uint64_t fx_holder[2];        // the effect actor's {name, 0}
     uint8_t fx_handle[0x40];      // and its spawn request handle
     char fx_name[48];
@@ -826,6 +827,22 @@ static void npad_step(Cpu *c) {
 
 // Link's riding poses: MasterCycleRide 1 while he sits on the bike, MasterCycleSpeed its speed, MasterCycleTrick what
 // it does (1 wheelie, 2 drift left, 3 drift right, 4 in the air, else 0); all 0 once he leaves.
+// The bike's own animation values (AS/MasterCycleZero.root.asb with the wheel rate added, wheel_asb.py): its wheels
+// turn at WheelRate times one turn in two seconds, which WHEEL_RATE makes the turn of a wheel of WHEEL_R rolling at
+// its speed; SteerL and SteerR (0 to 1) turn its handlebar. Without that file's WheelRate the wheels turn as the mod
+// has them (always) and the setter finds no such value.
+#define WHEEL_R    0.42f                               // m
+#define WHEEL_RATE (2.0f / (6.2831853f * WHEEL_R))     // WheelRate per m/s
+static void bike_pose(Cpu *c, uint64_t actor, float speed, float steer) {
+    static float bar;   // the handlebar follows the stick over about a tenth of a second
+    uint64_t as = player_as(actor);
+    if (!as) return;
+    bar += (steer - bar) * 0.25f;
+    bb_float(c, as, 3, fabsf(speed) * WHEEL_RATE);
+    bb_float(c, as, 4, bar < 0 ? fminf(1.0f, -bar) : 0.0f);
+    bb_float(c, as, 5, bar > 0 ? fminf(1.0f, bar) : 0.0f);
+}
+
 static void ride_pose(Cpu *c, uint64_t player, int near, int seated, float speed, int trick) {
     static int was;
     static char last_cmd[48];
@@ -987,6 +1004,7 @@ static void drive(Cpu *c, uint64_t actor) {
                                up.y, fwd.y, sqrtf(dot(ang, ang)));
         tipped(c, body, up, vel, ang, dt);
         if (player) ride_pose(c, player, 0, 0, 0, 0);
+        bike_pose(c, actor, 0, 0);
         snd_ride(1, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
         return;
     }
@@ -1212,6 +1230,7 @@ static void drive(Cpu *c, uint64_t actor) {
     int trick = airborne ? 4 : wheelie ? 1 : drifting ? (steer < 0 ? 2 : 3) : 0;
     (void)near;
     if (player) ride_pose(c, player, seated, seated, dot(vel, fwd_h), trick);
+    bike_pose(c, actor, dot(vel, fwd_h), seated ? steer : 0);
     snd_ride(1, seated, dot(vel, fwd_h), drive_vmax, s_gas, s_brake, drifting, wheelie, airborne, vel.y, s_empty, s_jump);
     // standing still, B goes to the game, which lets Link off the steering-stick seat as on any Zonai vehicle;
     // while it moves B is the brake and drift
@@ -1300,6 +1319,9 @@ void mastercycle_attach(void) {
         strcpy(blk->trick_name, "MasterCycleTrick");
         blk->bb_name[0] = guest(blk->ride_name), blk->bb_name[1] = guest(blk->speed_name);
         blk->bb_name[2] = guest(blk->trick_name);
+        strcpy(blk->wheel_name, "WheelRate"), strcpy(blk->steerl_name, "SteerL"), strcpy(blk->steerr_name, "SteerR");
+        blk->bb_name[3] = guest(blk->wheel_name), blk->bb_name[4] = guest(blk->steerl_name);
+        blk->bb_name[5] = guest(blk->steerr_name);
         const char *cap = "Master Cycle Zero";
         for (int k = 0; cap[k]; k++) blk->caption[k] = (uint8_t)cap[k];
         blk->provider[0] = 0;
