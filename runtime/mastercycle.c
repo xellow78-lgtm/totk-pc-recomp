@@ -76,6 +76,14 @@
 // seconds (BotW's FullEnergyLastSec for the bike, 360); with the battery empty it has no gas until the game has
 // recharged it.
 //
+// Fighting from the saddle (TOTK_MASTER_CYCLE_FIGHT=1, a trial): the game lets Link draw his bow and swing only on
+// the mounts main+0x1cfd130(seat type) accepts: bit <type> of 0x101b, Horse 0, LargeHorse 1, Lynel 3, Bear 4, Deer
+// 12. Its fourteen callers include the two that set the player's riding flags each frame (main+0x48fc9c and
+// main+0xbb0624: [player+0x145c] bit 6 for such a mount, bit 8 for a steering stick) and the ones in his sub-action
+// code (main+0x22e0b18, main+0x22ea110). At that function's entry (an inline point), while Link rides the bike, a
+// steering-stick seat (5) is answered as a horse's (0); every other caller of the seat type still sees a steering
+// stick, and other steering sticks are left alone.
+//
 // TOTK_MASTER_CYCLE=0: no wedge. TOTK_MASTER_CYCLE_ACTOR=<name>: the wedge summons that actor instead (no riding).
 // TOTK_MASTER_CYCLE_DRIVE=0: the bike is summoned but not driven or held upright. TOTK_MASTER_CYCLE_SPEED=<m/s>:
 // its top speed (5 to 60). TOTK_MASTER_CYCLE_BATTERY=<seconds>: how long a full battery lasts (30 to 3600; 0: riding
@@ -118,6 +126,7 @@
 #define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
 #define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
+#define FIGHT_MOUNT   0x1cfd130     // main, 1.4.3: bool (w0 = seat type): a mount Link fights from; the inline point
 #define NPAD_READ     0x47afac      // main, 1.4.3: the controller read's inline point (patches-v143.txt, npad_step)
 #define FN_COMPONENT  0x89f9b0      // main, 1.4.3: (Player module, index): the holder of that component
 #define FN_ENERGY_TYPE 0xc1ee50     // main, 1.4.3: (): the energy component's type
@@ -465,6 +474,12 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
 static volatile uint64_t mask_until;
 static volatile int let_b_through;   // set by drive while the bike stands still: B lets go of the seat (gets off)
 
+// The game asks whether a seat type is a mount Link fights from: while he rides the bike, its steering-stick seat
+// counts as a horse's. mask_until is ahead of the clock only while he sits on it.
+static void fight_mount(Cpu *c) {
+    if ((uint32_t)c->x[0] == 5 && plat_now_ns() < mask_until) c->x[0] = 0;
+}
+
 static void npad_step(Cpu *c) {
     if (!mask_until || plat_now_ns() > mask_until) return;
     uint64_t st = c->x[22];
@@ -575,10 +590,12 @@ static void drive(Cpu *c, uint64_t actor) {
         if (seated && !strncmp(as_command(player_as(player)), "Jump", 4)) off_until = now + JUMP_OFF_NS;
         if (now < off_until) on = 0;
         // riding means sitting on the seat through the game's Control prompt: his animation command is one of the
-        // vehicle ones (VehicleRideon, VehicleDrive). Standing or landing on top of the bike is not riding. A short
+        // vehicle ones (VehicleRideon, VehicleDrive) or a mount's (Ride..., which fighting from the saddle may
+        // give him). Standing or landing on top of the bike is not riding. A short
         // other command while he sits (a hit) is ridden through for RIDE_GRACE_NS.
         static uint64_t ride_seen;
-        if (on && !strncmp(as_command(player_as(player)), "Vehicle", 7)) ride_seen = now;
+        const char *cmd = as_command(player_as(player));
+        if (on && (!strncmp(cmd, "Vehicle", 7) || !strncmp(cmd, "Ride", 4))) ride_seen = now;
         if (!pin_link && (!ride_seen || now - ride_seen > RIDE_GRACE_NS)) {
             static uint64_t told;
             if (on && now - told > 2000000000ull)
@@ -873,6 +890,14 @@ void mastercycle_attach(void) {
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
             rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt); no riding", FRAME_STEP);
+        const char *fight = cfg_get("TOTK_MASTER_CYCLE_FIGHT");
+        if (fight && !strcmp(fight, "1")) {
+            if (rt_inline_host(FIGHT_MOUNT, fight_mount))
+                rt_log("mastercycle: Link fights from the bike as from a horse (TOTK_MASTER_CYCLE_FIGHT=1, a trial)");
+            else
+                rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt); no fighting from "
+                       "the bike", FIGHT_MOUNT);
+        }
         if (!rt_inline_host(NPAD_READ, npad_step))
             rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt): the game still sees "
                    "the bike's buttons while Link rides", NPAD_READ);
