@@ -47,7 +47,10 @@
 // climb speed is
 // capped to what the slope under it asks for, so a bump does not throw it, and past about 45 degrees nose up it gets
 // no throttle. A short loss of speed (a slope, snow) is driven through; held back for DRIVE_STALL_S (a wall), the
-// asked speed drops to the real one. Tipped more than 75 degrees (or on its nose or tail) nobody rides it, its spin
+// asked speed drops to the real one. Ridden on the ground its pitch is held to its path (GROUND_*: the physics' nose-down
+// spin is bounded tightly and its nose is pulled toward the pitch of its velocity), and a rock or ledge that holds
+// its front wheel is stepped over (STEP_*), since TotK's rigid wheels pivot the bike over what BotW's suspension
+// rides over. Tipped more than 75 degrees (ridden: for longer than BOTW_POSTURE_S; or on its nose or tail) nobody rides it, its spin
 // is damped so it comes to rest, and after lying still for a second it is turned back onto its wheels (tipped). Seated
 // means Link's position in the bike's frame lies on the saddle (SEAT_*) and his animation command is a vehicle one
 // (he took the seat through the game's Control prompt; standing on top of the bike does not drive it). The bike's physics body is
@@ -169,7 +172,21 @@
 #define DRIVE_LEAN    0.35f
 #define DRIVE_ROLL_K  10.0f
 #define DRIVE_ROLL_MAX 4.0f         // rad/s: the most the uprighting turns it
-#define DRIVE_PITCH_MAX 3.0f        // rad/s: pitch spin kept below this
+#define DRIVE_PITCH_MAX 3.0f        // rad/s: pitch spin kept below this (nose up, and either way with nobody on it)
+// Ridden on the ground its pitch is held to its path, as BotW's bike rides over rocks and bumps on its suspension
+// instead of pivoting over its front wheel (TotK's wheels are rigid):
+#define GROUND_NOSE_DOWN 0.8f       // rad/s: the most of the physics' nose-down spin that is kept...
+#define GROUND_PITCH_KEEP 0.5f      // ...this share of the bounded spin is kept, the rest comes from the pull below
+#define GROUND_PATH_S 0.15f         // s: the path's pitch (that of its velocity) is smoothed over this
+#define GROUND_PITCH_K 4.0f         // 1/s: its nose is pulled toward the path's pitch...
+#define GROUND_PITCH_FOLLOW 1.5f    // ...at up to this (rad/s)
+#define GROUND_NOSE_LOW 0.35f       // rad: nose this far below its path, it is lifted at GROUND_PITCH_FOLLOW at least
+#define STEP_BLOCK    0.5f          // moving below this share of an asked speed above STEP_MIN_V...
+#define STEP_MIN_V    5.0f
+#define STEP_BLOCK_S  0.08f         // ...for this long on the ground: a rock or a ledge holds its front wheel,
+#define STEP_UP       3.0f          // so it is lifted at this (m/s) for STEP_UP_S, STEP_AGAIN_S apart
+#define STEP_UP_S     0.15f
+#define STEP_AGAIN_S  1.0f
 #define DRIVE_UP_MAX  4.0f          // m/s: the most it climbs on flat ground while driven (a bump does not throw it)
 #define DRIVE_CLIMB   1.15f         // on a slope it may climb this times the rise its pitch asks for (speed * tan)
 #define DRIVE_CLIMB_GROUND 0.7f     // and, on the ground, up to this times its speed (35 degrees) wherever the ground
@@ -177,7 +194,8 @@
 #define DRIVE_CLIMB_MAX 0.77f       // fwd.y above this (about 50 degrees nose up): no throttle, it rolls back
 #define DRIVE_STALL   0.3f          // moving below this share of the asked speed...
 #define DRIVE_STALL_S 0.8f          // ...for this many seconds: held back (a wall), the asked speed drops to the real one
-#define DRIVE_TILT    0.2588f       // up.y below this (75 degrees over, BotW's FallOverThresholdAngle): tipped()
+#define DRIVE_TILT    0.2588f       // up.y below this (75 degrees over, BotW's FallOverThresholdAngle): tipped()...
+#define BOTW_POSTURE_S 0.6f         // ...at once with nobody on it, ridden only after this long (InvalidPostureLimitSec)
 #define DRIVE_YAW_DAMP 0.85f        // per frame while nobody rides it
 #define TIP_DAMP      0.9f          // per frame: a tipped bike's spin
 #define TIP_STILL     1.5f          // m/s and rad/s: below both a tipped bike counts as lying still
@@ -605,10 +623,15 @@ static void drive(Cpu *c, uint64_t actor) {
         }
     }
     float fl = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z), rl = sqrtf(right.x * right.x + right.z * right.z);
-    if (up.y <= DRIVE_TILT || fl < 0.05f || rl < 0.05f) {
-        // tipped over (on its side, its nose or its tail): nobody rides it, its spin is damped, and once it lies
+    static float over_t;
+    over_t = up.y <= DRIVE_TILT ? over_t + dt : 0;
+    if (fl < 0.05f || rl < 0.05f || (up.y <= DRIVE_TILT && (!seated || over_t > BOTW_POSTURE_S))) {
+        // tipped over (on its side, its nose or its tail; ridden, only once it has been over for BOTW_POSTURE_S, the
+        // uprighting below working against it meanwhile): nobody rides it, its spin is damped, and once it lies
         // still it is turned back onto its wheels
-        if (seated) seated = 0, rt_log("mastercycle: Link is off the bike (it tipped over)");
+        if (seated)
+            seated = 0, rt_log("mastercycle: Link is off the bike (it tipped over: up %.2f, nose %.2f, spin %.1f rad/s)",
+                               up.y, fwd.y, sqrtf(dot(ang, ang)));
         tipped(c, body, up, vel, ang, dt);
         if (player) ride_pose(c, player, 0, 0, 0, 0);
         return;
@@ -631,7 +654,9 @@ static void drive(Cpu *c, uint64_t actor) {
     if (on != seated) {
         seated = on;
         speed = dot(vel, fwd_h);
-        rt_log("mastercycle: Link %s the bike", on ? "sits on" : "is off");
+        rt_log("mastercycle: Link %s the bike (up %.2f, nose %.2f, spin %.1f rad/s, moving %.1f m/s, his command %s)",
+               on ? "sits on" : "is off", up.y, fwd.y, sqrtf(dot(ang, ang)), dot(vel, fwd_h),
+               player ? as_command(player_as(player)) : "-");
     }
     if (seated && player && pin_link) {
         // Link's actor at STAND_* on the seat, facing where the bike faces (yaw only: he leans in his poses); where
@@ -744,6 +769,12 @@ static void drive(Cpu *c, uint64_t actor) {
         float up_max = fmaxf(DRIVE_UP_MAX, fabsf(speed) * rise * DRIVE_CLIMB);
         if (grounded) up_max = fmaxf(up_max, fabsf(speed) * DRIVE_CLIMB_GROUND);
         float vy = jump_t == 0 ? JUMP_UP : jump_t < 0.8f ? vel.y : fminf(vel.y, up_max);   // a jump is not capped
+        // a rock or a ledge holding its front wheel: lifted over it (BotW's bike rolls over them)
+        static float block_t, step_t, step_cool;
+        if (step_cool > 0) step_cool -= dt;
+        block_t = grounded && !steep && speed > STEP_MIN_V && actual < speed * STEP_BLOCK ? block_t + dt : 0;
+        if (block_t > STEP_BLOCK_S && step_cool <= 0) step_t = STEP_UP_S, step_cool = STEP_AGAIN_S, block_t = 0;
+        if (step_t > 0) step_t -= dt, vy = fmaxf(vy, STEP_UP);
         // a drift's travel turns toward the nose at DRIFT_GRIP only, so the bike slides with its rear out
         V3 dir = fwd_h;
         if (drifting) {
@@ -784,6 +815,18 @@ static void drive(Cpu *c, uint64_t actor) {
         float follow = fmaxf(-AIR_PITCH_FOLLOW, fminf(AIR_PITCH_FOLLOW, (path - now) * 3.0f));
         float want = pr * AIR_PITCH_DAMP + follow * (1.0f - AIR_PITCH_DAMP);
         w = add(w, mul(right, want - pr));
+    } else if (seated) {
+        // ridden on the ground: the physics' pitch spin is bounded (nose down far tighter: that is the flip over the
+        // front wheel) and its nose is pulled toward the pitch of its path
+        static float path_s;
+        float along = dot(vel, fwd_h), now = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y)));
+        float path = fabsf(along) > 3.0f ? atan2f(vel.y, fabsf(along)) * (along < 0 ? -1.f : 1.f) : now;
+        path_s += (path - path_s) * fminf(1.0f, dt / GROUND_PATH_S);
+        float follow = fmaxf(-GROUND_PITCH_FOLLOW, fminf(GROUND_PITCH_FOLLOW, (path_s - now) * GROUND_PITCH_K));
+        float want = fmaxf(-GROUND_NOSE_DOWN, fminf(DRIVE_PITCH_MAX, pr)) * GROUND_PITCH_KEEP +
+                     follow * (1.0f - GROUND_PITCH_KEEP);
+        if (now < path_s - GROUND_NOSE_LOW) want = fmaxf(want, GROUND_PITCH_FOLLOW);
+        w = add(w, mul(right, want - pr));
     } else {
         w = add(w, mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)) - pr));
     }
@@ -799,8 +842,9 @@ static void drive(Cpu *c, uint64_t actor) {
 
     if (seated && now - last_log > 2000000000ull) {
         last_log = now;
-        rt_log("mastercycle: drive speed %.1f m/s (moving %.1f), steer %.2f, buttons %#llx, roll error %.2f", speed,
-               dot(vel, fwd_h), steer, (unsigned long long)buttons, dot(err, fwd));
+        rt_log("mastercycle: drive speed %.1f m/s (moving %.1f), steer %.2f, buttons %#llx, roll error %.2f, nose "
+               "%.2f, pitch spin %.2f rad/s", speed, dot(vel, fwd_h), steer, (unsigned long long)buttons,
+               dot(err, fwd), fwd.y, dot(ang, right));
     }
 }
 
