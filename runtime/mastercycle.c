@@ -49,7 +49,8 @@
 // no throttle. A short loss of speed (a slope, snow) is driven through; held back for DRIVE_STALL_S (a wall), the
 // asked speed drops to the real one. Tipped more than 75 degrees (or on its nose or tail) nobody rides it, its spin
 // is damped so it comes to rest, and after lying still for a second it is turned back onto its wheels (tipped). Seated
-// means Link's position in the bike's frame lies on the saddle (SEAT_*). The bike's physics body is
+// means Link's position in the bike's frame lies on the saddle (SEAT_*) and his animation command is a vehicle one
+// (he took the seat through the game's Control prompt; standing on top of the bike does not drive it). The bike's physics body is
 // [[[[actor+0x228]+0x50]+0x20]+0x150] (main+0xc3c734 returns the middle step: the plugin's Stasis reads it so,
 // plugin+0x690 and +0x700); its linear velocity sits at body+0xf8 and its angular velocity at body+0x104, written
 // through main+0x567750(body, &v) and main+0x25a1f0(body, &w) (1.2.1 main+0xacc874 and main+0xacc65c, which the
@@ -140,6 +141,7 @@
 #define SADDLE_FWD    (-0.005f)
 #define STAND_UP      1.175f
 #define STAND_FWD     0.33f
+#define RIDE_GRACE_NS 500000000ull  // seated this long after his last vehicle animation command
 #define JUMP_OFF_NS   1000000000ull // after Link jumps off (his Jump command) he is not taken back for this long
 
 // Seated: Link's position in the bike's frame (right, up, forward from the bike's origin), metres.
@@ -572,6 +574,18 @@ static void drive(Cpu *c, uint64_t actor) {
         static uint64_t off_until;
         if (seated && !strncmp(as_command(player_as(player)), "Jump", 4)) off_until = now + JUMP_OFF_NS;
         if (now < off_until) on = 0;
+        // riding means sitting on the seat through the game's Control prompt: his animation command is one of the
+        // vehicle ones (VehicleRideon, VehicleDrive). Standing or landing on top of the bike is not riding. A short
+        // other command while he sits (a hit) is ridden through for RIDE_GRACE_NS.
+        static uint64_t ride_seen;
+        if (on && !strncmp(as_command(player_as(player)), "Vehicle", 7)) ride_seen = now;
+        if (!pin_link && (!ride_seen || now - ride_seen > RIDE_GRACE_NS)) {
+            static uint64_t told;
+            if (on && now - told > 2000000000ull)
+                told = now, rt_log("mastercycle: Link is on top of the bike but not on its seat (his command is \"%s\")",
+                                   as_command(player_as(player)));
+            on = 0;
+        }
     }
     float fl = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z), rl = sqrtf(right.x * right.x + right.z * right.z);
     if (up.y <= DRIVE_TILT || fl < 0.05f || rl < 0.05f) {
