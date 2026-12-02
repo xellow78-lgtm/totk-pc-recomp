@@ -42,8 +42,8 @@
 // exists, every frame keeps it upright (its roll pulled to the lean the steering asks for, its pitch left to the
 // ground but its spin bounded, its yaw spin damped while nobody rides it) and, while Link sits on its seat and it
 // stands less than 75 degrees over, drives it: the left stick forward (or A) is the gas, the stick back (or B) brakes
-// and reverses, the stick steers, B with the stick sideways while going fast drifts, the stick back while going pulls a
-// wheelie, L jumps, and the stick alone while stopped turns it on the spot (BOTW_* are BotW's own numbers, the rest chosen); its
+// and reverses, the stick steers, B with the stick sideways while going fast drifts, the crouch button while going
+// pulls a wheelie, L jumps, and the stick alone while stopped turns it on the spot (BOTW_* are BotW's own numbers, the rest chosen); its
 // climb speed is
 // capped to what the slope under it asks for, so a bump does not throw it, and past about 45 degrees nose up it gets
 // no throttle. A short loss of speed (a slope, snow) is driven through; held back for DRIVE_STALL_S (a wall), the
@@ -247,11 +247,11 @@
 // Not in BotW's files (its engine code decides them); chosen here:
 #define DRIFT_TURN    1.8f          // a drift turns this much faster than a ride...
 #define DRIFT_GRIP    3.0f          // ...while its travel follows its nose at this rate (1/s), so the rear slides out
-#define WHEELIE_DEG   35.0f         // the nose-up angle a wheelie holds; it lasts while the stick is held back
+#define WHEELIE_DEG   35.0f         // the nose-up angle a wheelie holds; it lasts while the crouch button is held
                                     // (BotW ends it after ManualWheelieLastSec 2.5 and forbids the next for 1 s; the
                                     // player asked for no limit)
 #define WHEELIE_COOL_S 0.3f         // s between wheelies
-#define WHEELIE_MIN_V 3.0f          // m/s: going faster than this the stick back or the crouch button pulls a wheelie
+#define WHEELIE_MIN_V 3.0f          // m/s: going faster than this the crouch button pulls a wheelie
 #define JUMP_UP       7.5f          // m/s straight up a jump gives...
 #define JUMP_HOLD_S   0.1f          // ...held for this long, so the ground contact of the first frames cannot eat it
 #define AIR_NOSE      0.14f         // rad: in the air its nose is held at least this far up (BotW's bike comes off a
@@ -264,7 +264,8 @@
 #define AIR_PITCH_FOLLOW 1.2f       // ...while its nose turns toward its path at up to this (rad/s)
 #define AIR_TURN      0.5f          // share of the steering it keeps in the air
 // The controls: the left stick forward is the gas (as far as it is pushed) and A full gas; the stick back or B brakes
-// and reverses; B with the stick sideways while going fast drifts; the stick back while going pulls a wheelie (stopped or slow it brakes and reverses); L jumps. The crouch button (the left stick pressed) pulls a wheelie too.
+// and reverses; B with the stick sideways while going fast drifts; the crouch button (the left stick pressed) while
+// going pulls a wheelie; L jumps.
 // ZL and ZR are left to the game (ZL is its lock-on, under which A talks to people).
 #define BUTTON_A      (1ull << 0)
 #define BUTTON_B      (1ull << 1)
@@ -1168,10 +1169,11 @@ static void drive(Cpu *c, uint64_t actor) {
         if (empty != dead) dead = empty, rt_log("mastercycle: the battery %s", empty ? "is empty: no gas" : "is back");
         if (empty) throttle = 0;
         int gas = throttle > 0, a_held = (buttons & BUTTON_A) != 0;
-        // the stick back brakes and reverses only below WHEELIE_MIN_V; going faster it pulls a wheelie and B is the brake
-        int brake = (buttons & BUTTON_B) || (!a_held && stick_down > 0.5f && speed <= WHEELIE_MIN_V);
-        // the wheelie is asked for by the stick back or by the crouch button (the left stick pressed)
-        int pull = stick_down > 0.7f || (buttons & BUTTON_LS), keep = stick_down > 0.4f || (buttons & BUTTON_LS);
+        // the stick back (without A) or B brakes and reverses, at any speed
+        int brake = (buttons & BUTTON_B) || (!a_held && stick_down > 0.5f);
+        // the wheelie is asked for by the crouch button alone (the left stick pressed); the player asked for the
+        // stick back not to pull one
+        int pull = (buttons & BUTTON_LS) != 0, keep = pull;
         float actual = dot(vel, fwd_h);
         s_gas = gas, s_brake = brake, s_empty = empty;
         // held back for a while (a wall, a rock): the asked speed falls to the real one, so it does not shove on.
@@ -1208,8 +1210,8 @@ static void drive(Cpu *c, uint64_t actor) {
         if (airborne) yaw *= AIR_TURN;
         // turn on the spot while stopped, no gas or brake (BotW's spin turn)
         if (fabsf(actual) < 1.0f && !gas && !brake && fabsf(steer) > 0.5f) yaw = steer * SPIN_TURN * toward_right;
-        // wheelie (BotW: the stick down while going): starts with the bike within BOTW_WHEELIE_RANGE of level, lasts
-        // while the stick is held back (B ends it), then none for WHEELIE_COOL_S
+        // wheelie (BotW: the stick down while going; here the crouch button): starts with the bike within
+        // BOTW_WHEELIE_RANGE of level, lasts while the button is held (B ends it), then none for WHEELIE_COOL_S
         float pitch_deg = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y))) * 57.29578f;
         if (!wheelie && pull && !(buttons & BUTTON_B) && speed > WHEELIE_MIN_V && grounded && wheelie_cool <= 0 &&
             fabsf(pitch_deg) < BOTW_WHEELIE_RANGE) {
