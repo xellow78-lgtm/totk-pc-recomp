@@ -195,7 +195,15 @@
 #define DRIVE_CLIMB   1.15f         // on a slope it may climb this times the rise its pitch asks for (speed * tan)
 #define DRIVE_CLIMB_GROUND 0.7f     // and, on the ground, up to this times its speed (35 degrees) wherever the ground
                                     // turns its path upward (the foot of a slope, before its pitch has followed)
-#define DRIVE_CLIMB_MAX 0.9f        // fwd.y above this (about 64 degrees nose up): no throttle, it rolls back
+#define DRIVE_CLIMB_MAX 0.77f       // fwd.y above this (about 50 degrees nose up): no throttle, it rolls back
+// The game takes Link off a steering-stick seat once the seat leans about 60 degrees from upright (every such unseat
+// logged had up.y between 0.42 and 0.50, whatever the speed; making his seat constraint unbreakable did not stop
+// them). Ridden, the bike is kept well inside that:
+#define GUARD_NOSE_UP 0.70f         // rad (40 degrees): its nose is turned back down past this...
+#define GUARD_NOSE_DOWN 0.80f       // ...and back up past this far down (46 degrees),
+#define GUARD_K       15.0f         // at this rate per radian past the limit (1/s),
+#define GUARD_RATE    8.0f          // up to this (rad/s); the physics' spin the other way is dropped
+#define GUARD_UP      0.75f         // up.y below this (41 degrees over): its roll is righted at DRIVE_ROLL_HARD
 #define DRIVE_STALL   0.3f          // moving below this share of the asked speed...
 #define DRIVE_STALL_S 0.8f          // ...for this many seconds: held back (a wall), the asked speed drops to the real one
 #define DRIVE_TILT    0.2588f       // up.y below this (75 degrees over, BotW's FallOverThresholdAngle): tipped()...
@@ -822,7 +830,8 @@ static void drive(Cpu *c, uint64_t actor) {
     w.y = seated ? yaw : w.y * DRIVE_YAW_DAMP;
     float roll_err = dot(err, fwd);
     // (not with its nose steeply up or down: there a turn about its forward axis is mostly a turn about world up)
-    float roll_max = seated && fabsf(roll_err) > DRIVE_ROLL_FAR && fl > 0.7f ? DRIVE_ROLL_HARD : DRIVE_ROLL_MAX;
+    float roll_max = seated && ((fabsf(roll_err) > DRIVE_ROLL_FAR && fl > 0.7f) || up.y < GUARD_UP) ? DRIVE_ROLL_HARD
+                                                                                                       : DRIVE_ROLL_MAX;
     float rk = fmaxf(-roll_max, fminf(roll_max, roll_err * DRIVE_ROLL_K));
     w = add(w, mul(fwd, rk - dot(w, fwd)));
     float pr = dot(w, right);
@@ -858,6 +867,18 @@ static void drive(Cpu *c, uint64_t actor) {
         w = add(w, mul(right, want - pr));
     } else {
         w = add(w, mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)) - pr));
+    }
+    if (seated) {
+        // the posture guard: past either nose limit the pitch spin is at least the turn back, whatever the branch
+        // above or the physics wanted
+        float at = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y))), spin = dot(w, right);
+        if (at > GUARD_NOSE_UP) {
+            float back = -fminf(GUARD_RATE, (at - GUARD_NOSE_UP) * GUARD_K);
+            if (spin > back) w = add(w, mul(right, back - spin));
+        } else if (at < -GUARD_NOSE_DOWN) {
+            float back = fminf(GUARD_RATE, (-GUARD_NOSE_DOWN - at) * GUARD_K);
+            if (spin < back) w = add(w, mul(right, back - spin));
+        }
     }
     set_vec(c, FN_SET_ANGVEL, body, 1, w);
     // poses only while seated (without a steering-stick seat, standing beside the bike is just standing)
