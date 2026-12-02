@@ -106,6 +106,7 @@
 #define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
 #define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
+#define NPAD_READ     0x47afac      // main, 1.4.3: the controller read's inline point (patches-v143.txt, npad_step)
 #define PENDING_NS    15000000000ull   // a request that has not finished by then is given up
 #define BB_SET_FLOAT  0xa8          // the AS blackboard's vtable slot: (bb, &name, s0)
 #define MAIN_TEXT_END 0x2bb9c00     // main, 1.4.3: the end of .text (a vtable entry outside it is not called)
@@ -129,10 +130,12 @@
 #define DRIVE_ROLL_MAX 4.0f         // rad/s: the most the uprighting turns it
 #define DRIVE_PITCH_MAX 3.0f        // rad/s: pitch spin kept below this
 #define DRIVE_UP_MAX  4.0f          // m/s: the most it climbs on flat ground while driven (a bump does not throw it)
-#define DRIVE_CLIMB   1.15f         // on a slope it may climb this times the rise its pitch asks for (speed * fwd.y)
-#define DRIVE_CLIMB_MAX 0.7f        // fwd.y above this (about 45 degrees nose up): no throttle, it rolls back
-#define DRIVE_STALL   0.5f          // moving below this share of the asked speed...
-#define DRIVE_STALL_S 0.4f          // ...for this many seconds: held back (a wall), the asked speed drops to the real one
+#define DRIVE_CLIMB   1.15f         // on a slope it may climb this times the rise its pitch asks for (speed * tan)
+#define DRIVE_CLIMB_GROUND 0.7f     // and, on the ground, up to this times its speed (35 degrees) wherever the ground
+                                    // turns its path upward (the foot of a slope, before its pitch has followed)
+#define DRIVE_CLIMB_MAX 0.77f       // fwd.y above this (about 50 degrees nose up): no throttle, it rolls back
+#define DRIVE_STALL   0.3f          // moving below this share of the asked speed...
+#define DRIVE_STALL_S 0.8f          // ...for this many seconds: held back (a wall), the asked speed drops to the real one
 #define DRIVE_TILT    0.2588f       // up.y below this (75 degrees over, BotW's FallOverThresholdAngle): tipped()
 #define DRIVE_YAW_DAMP 0.85f        // per frame while nobody rides it
 #define TIP_DAMP      0.9f          // per frame: a tipped bike's spin
@@ -158,8 +161,12 @@
 #define WHEELIE_DEG   25.0f         // the nose-up angle a wheelie holds
 #define JUMP_UP       6.0f          // m/s straight up a jump gives (about 1.8 m)
 #define SPIN_TURN     2.5f          // rad/s: the turn on the spot while stopped
-#define GROUND_SPREAD 0.6f          // m/s: vertical speed this steady over GROUND_S counts as on the ground
-#define GROUND_S      0.15f
+#define AIR_FRAMES    5             // frames in a row of free fall (vertical speed falling at AIR_G_MIN..MAX)...
+#define AIR_G_MIN     5.0f          // ...m/s^2: the ground stops that at once, so it is in the air
+#define AIR_G_MAX     25.0f
+#define AIR_PITCH_DAMP 0.9f         // per frame in the air: its pitch spin (a ramp's lip no longer flips it)...
+#define AIR_PITCH_FOLLOW 1.2f       // ...while its nose turns toward its path at up to this (rad/s)
+#define AIR_TURN      0.5f          // share of the steering it keeps in the air
 // The controls: the left stick forward is the gas (as far as it is pushed) and A full gas; the stick back or B brakes
 // and reverses; B with the stick sideways while going fast drifts; A with the stick back pulls a wheelie; L jumps.
 // ZL and ZR are left to the game (ZL is its lock-on, under which A talks to people).
@@ -183,8 +190,8 @@ typedef struct {
     uint64_t holder[2];           // {actor name, 0}
     uint8_t handle[0x40];         // the spawn request handle
     float vec[2][4];              // the velocities handed to the body setters
-    uint64_t bb_name[2];          // the blackboard names' pointers (the setter takes &pointer)
-    char ride_name[24], speed_name[24];
+    uint64_t bb_name[3];          // the blackboard names' pointers (the setter takes &pointer)
+    char ride_name[24], speed_name[24], trick_name[24];
 } Block;
 static Block *blk;   // guest-visible (mem_kernel_alloc)
 
@@ -363,7 +370,7 @@ static const char *as_command(uint64_t as) {
     return memchr(n, 0, 64) ? n : "";
 }
 
-// Sets a float on the AS's blackboard (which = 0 MasterCycleRide, 1 MasterCycleSpeed).
+// Sets a float on the AS's blackboard (which = 0 MasterCycleRide, 1 MasterCycleSpeed, 2 MasterCycleTrick).
 static void bb_float(Cpu *c, uint64_t as, int which, float v) {
     uint64_t bb = as && mem_guest_readable(as + 0x40, 8) ? u64_at(as + 0x40) : 0;
     if (!bb || (bb & 7) || !mem_guest_readable(bb, 0xe0)) return;
@@ -374,8 +381,31 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
     rt_call(c, fn, 2, bb, guest(&blk->bb_name[which]));
 }
 
-// Link's riding poses: MasterCycleRide 1 near the bike, MasterCycleSpeed the speed while seated; 0 once he leaves.
-static void ride_pose(Cpu *c, uint64_t player, int near, int seated, float speed) {
+// While Link sits on the bike the game must not see the bike's own controls: the left stick would walk him off the
+// seat, B make him sprint, A talk or pick up, L open the ability wheel. The inline point at main+0x47afac is where the
+// game's controller read (main+0x47aec0) arrives after any of its nn::hid::GetNpadStates calls (main+0x47afa4 and
+// the four after it, one per controller style); x22 is then the array of the 16 states just read (0x28 bytes each:
+// sampling number, buttons at +8, left stick x, y at +0x10, right stick at +0x18). From there those buttons, the
+// left stick and its direction bits are cleared while mask_until (set each frame by drive while Link is seated) has
+// not passed, so a paused game, where the frame step stops, gets its buttons back within MASK_HOLD_NS.
+#define MASK_HOLD_NS   100000000ull
+#define NPAD_MASKED    ((1ull << 0) | (1ull << 1) | (1ull << 6) | (0xfull << 16))   // A, B, L, left stick directions
+static volatile uint64_t mask_until;
+
+static void npad_step(Cpu *c) {
+    if (!mask_until || plat_now_ns() > mask_until) return;
+    uint64_t st = c->x[22];
+    if (!st || (st & 7) || !mem_guest_readable(st, 16 * 0x28)) return;
+    for (int i = 0; i < 16; i++) {
+        uint64_t e = st + (uint64_t)i * 0x28;
+        *(volatile uint64_t *)(uintptr_t)(e + 8) &= ~NPAD_MASKED;
+        *(volatile uint64_t *)(uintptr_t)(e + 0x10) = 0;   // left stick x and y
+    }
+}
+
+// Link's riding poses: MasterCycleRide 1 while he sits on the bike, MasterCycleSpeed its speed, MasterCycleTrick what
+// it does (1 wheelie, 2 drift left, 3 drift right, 4 in the air, else 0); all 0 once he leaves.
+static void ride_pose(Cpu *c, uint64_t player, int near, int seated, float speed, int trick) {
     static int was;
     static char last_cmd[48];
     uint64_t as = player_as(player);
@@ -383,6 +413,7 @@ static void ride_pose(Cpu *c, uint64_t player, int near, int seated, float speed
     if (near || was) {
         bb_float(c, as, 0, near ? 1.0f : 0.0f);
         bb_float(c, as, 1, seated ? fabsf(speed) : 0.0f);
+        bb_float(c, as, 2, near ? (float)trick : 0.0f);
     }
     if (near != was) rt_log("mastercycle: Link's bike poses %s", near ? "on" : "off");
     was = near;
@@ -423,7 +454,8 @@ static void drive(Cpu *c, uint64_t actor) {
     static int seated, logged_body;
     static float speed, stall;
     static int drifting, wheelie;
-    static float wheelie_t, wheelie_cool, jump_cool, jump_t, vy_lo, vy_hi, vy_t, wheelie_pitch;
+    static float wheelie_t, wheelie_cool, jump_cool, jump_t, wheelie_pitch;
+    static int airborne;
     static uint64_t prev_buttons;
     static V3 travel;   // a drift's travel direction (horizontal, unit)
     uint64_t now = plat_now_ns();
@@ -458,7 +490,7 @@ static void drive(Cpu *c, uint64_t actor) {
         // still it is turned back onto its wheels
         if (seated) seated = 0, rt_log("mastercycle: Link is off the bike (it tipped over)");
         tipped(c, body, up, vel, ang, dt);
-        if (player) ride_pose(c, player, 0, 0, 0);
+        if (player) ride_pose(c, player, 0, 0, 0, 0);
         return;
     }
     righting = 0, settled = 0;
@@ -472,13 +504,15 @@ static void drive(Cpu *c, uint64_t actor) {
     uint64_t buttons = 0;
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     float steer = 0, yaw = 0;
-    // on the ground: its vertical speed has stayed within GROUND_SPREAD for GROUND_S (in the air gravity changes it
-    // by 1.5 m/s in that time)
-    vy_t += dt;
-    if (vel.y < vy_lo) vy_lo = vel.y;
-    if (vel.y > vy_hi) vy_hi = vel.y;
-    static int grounded;
-    if (vy_t >= GROUND_S) grounded = vy_hi - vy_lo < GROUND_SPREAD, vy_lo = vy_hi = vel.y, vy_t = 0;
+    // in the air: its vertical speed has fallen as in free fall for AIR_FRAMES frames in a row (on the ground, even
+    // a bumpy one at full speed, the wheels break that run at once)
+    static float prev_vy;
+    static int fall_frames;
+    float g_now = dt > 0 ? (prev_vy - vel.y) / dt : 0;
+    fall_frames = g_now > AIR_G_MIN && g_now < AIR_G_MAX ? fall_frames + 1 : 0;
+    prev_vy = vel.y;
+    airborne = fall_frames >= AIR_FRAMES;
+    int grounded = !airborne;
     if (wheelie_cool > 0) wheelie_cool -= dt;
     if (jump_cool > 0) jump_cool -= dt;
     jump_t += dt;
@@ -493,7 +527,7 @@ static void drive(Cpu *c, uint64_t actor) {
         float actual = dot(vel, fwd_h);
         // held back for a while (a wall, a rock): the asked speed falls to the real one, so it does not shove on.
         // Short losses (a slope's first metres, snow, a bump) leave it alone.
-        if (fabsf(speed) > 2.0f && fabsf(actual) < fabsf(speed) * DRIVE_STALL) stall += dt;
+        if (!airborne && fabsf(speed) > 2.0f && fabsf(actual) < fabsf(speed) * DRIVE_STALL) stall += dt;
         else stall = 0;
         if (stall > DRIVE_STALL_S) speed = actual, stall = 0;
         // nose up past DRIVE_CLIMB_MAX in its direction of travel: no throttle, left to the physics (it rolls back)
@@ -508,7 +542,8 @@ static void drive(Cpu *c, uint64_t actor) {
         } else if (drifting && (!(buttons & BUTTON_B) || speed < BOTW_DRIFT_ABORT_V || fabsf(steer) < BOTW_DRIFT_ABORT_ST)) {
             drifting = 0;
         }
-        if (steep) ;
+        if (airborne) drifting = 0;
+        if (steep || airborne) ;   // no throttle on a wall or in the air: it keeps what it has
         else if (drifting) speed += (fminf(drive_vmax * BOTW_DRIFT_SPEED, speed) - speed) * fminf(1.0f, 2.0f * dt);
         else if (gas && !brake) speed += DRIVE_ACCEL * throttle * dt;
         else if (brake) speed -= DRIVE_BRAKE * dt;
@@ -520,6 +555,7 @@ static void drive(Cpu *c, uint64_t actor) {
         float grip = fminf(1.0f, fabsf(speed) / 3.0f);
         yaw = steer * DRIVE_TURN * grip * (speed < 0 ? -1.f : 1.f) * toward_right;
         if (drifting) yaw *= DRIFT_TURN;
+        if (airborne) yaw *= AIR_TURN;
         // turn on the spot while stopped, no gas or brake (BotW's spin turn)
         if (fabsf(actual) < 1.0f && !gas && !brake && fabsf(steer) > 0.5f) yaw = steer * SPIN_TURN * toward_right;
         // wheelie (BotW: the stick down while going): starts with the bike within BOTW_WHEELIE_RANGE of level, lasts
@@ -534,14 +570,18 @@ static void drive(Cpu *c, uint64_t actor) {
         }
         // jump (BotW: L) from the ground, BOTW_JUMP_INTERVAL apart
         if ((buttons & BUTTON_L) && !(prev_buttons & BUTTON_L) && grounded && jump_cool <= 0) {
-            jump_cool = BOTW_JUMP_INTERVAL, jump_t = 0, grounded = 0;
+            jump_cool = BOTW_JUMP_INTERVAL, jump_t = 0;
             rt_log("mastercycle: jump at %.1f m/s", speed);
         }
         // The climb the game's physics gave it is kept up to the cap; on a slope the cap is the rise the bike's pitch
         // (it lies on the ground) asks for at this speed, so it climbs the hill instead of the ground eating its speed.
         // The cap only limits the physics' own vertical speed and adds none, so off a ramp it still falls.
-        // (the rise is speed * tan(pitch); speed * fwd.y * DRIVE_CLIMB covers it up to about 30 degrees)
-        float up_max = fmaxf(DRIVE_UP_MAX, fabsf(speed) * (speed < 0 ? -fwd.y : fwd.y) * DRIVE_CLIMB);
+        // On the ground it may also climb up to DRIVE_CLIMB_GROUND times its speed: where a slope starts, the ground
+        // turns its path upward before its pitch has followed, and capping that ate its speed there.
+        float fy = speed < 0 ? -fwd.y : fwd.y;
+        float rise = fy > 0 ? fy / sqrtf(fmaxf(0.05f, 1.0f - fy * fy)) : 0;   // tan of its pitch
+        float up_max = fmaxf(DRIVE_UP_MAX, fabsf(speed) * rise * DRIVE_CLIMB);
+        if (grounded) up_max = fmaxf(up_max, fabsf(speed) * DRIVE_CLIMB_GROUND);
         float vy = jump_t == 0 ? JUMP_UP : jump_t < 0.8f ? vel.y : fminf(vel.y, up_max);   // a jump is not capped
         // a drift's travel turns toward the nose at DRIFT_GRIP only, so the bike slides with its rear out
         V3 dir = fwd_h;
@@ -573,11 +613,25 @@ static void drive(Cpu *c, uint64_t actor) {
         float now_deg = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y))) * 57.29578f;
         float want = fmaxf(-BOTW_WHEELIE_RISE, fminf(BOTW_WHEELIE_RISE, (wheelie_pitch + WHEELIE_DEG - now_deg) * 8.0f));
         w = add(w, mul(right, want / 57.29578f - pr));
+    } else if (airborne) {
+        // in the air nothing turns it but what it took off with: that spin is damped by AIR_PITCH_DAMP a frame and
+        // its nose is turned toward its path (the pitch of its velocity) at AIR_PITCH_FOLLOW at most, so it lands on
+        // its wheels instead of flipping
+        float hv = sqrtf(vel.x * vel.x + vel.z * vel.z);
+        float path = atan2f(vel.y, fmaxf(hv, 0.1f)) * (dot(vel, fwd_h) < 0 ? -1.f : 1.f);
+        float now = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y)));
+        float follow = fmaxf(-AIR_PITCH_FOLLOW, fminf(AIR_PITCH_FOLLOW, (path - now) * 3.0f));
+        float want = pr * AIR_PITCH_DAMP + follow * (1.0f - AIR_PITCH_DAMP);
+        w = add(w, mul(right, want - pr));
     } else {
         w = add(w, mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)) - pr));
     }
     set_vec(c, FN_SET_ANGVEL, body, 1, w);
-    if (player) ride_pose(c, player, near, seated, dot(vel, fwd_h));
+    // poses only while seated (without a steering-stick seat, standing beside the bike is just standing)
+    int trick = airborne ? 4 : wheelie ? 1 : drifting ? (steer < 0 ? 2 : 3) : 0;
+    (void)near;
+    if (player) ride_pose(c, player, seated, seated, dot(vel, fwd_h), trick);
+    if (seated) mask_until = plat_now_ns() + MASK_HOLD_NS;
 
     if (seated && now - last_log > 2000000000ull) {
         last_log = now;
@@ -606,7 +660,7 @@ static void frame_step(Cpu *c) {
         if (!actor) {
             rt_log("mastercycle: the bike is gone");
             uint64_t player = player_actor();
-            if (player) ride_pose(c, player, 0, 0, 0);
+            if (player) ride_pose(c, player, 0, 0, 0, 0);
             rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);   // as the plugin's Wolf Link, +0x69234
             handle_reset();
         } else if (!strcmp(blk->name, "MasterCycleZero")) {
@@ -645,7 +699,9 @@ void mastercycle_attach(void) {
         strcpy(blk->name, actor);
         strcpy(blk->ride_name, "MasterCycleRide");
         strcpy(blk->speed_name, "MasterCycleSpeed");
+        strcpy(blk->trick_name, "MasterCycleTrick");
         blk->bb_name[0] = guest(blk->ride_name), blk->bb_name[1] = guest(blk->speed_name);
+        blk->bb_name[2] = guest(blk->trick_name);
         const char *cap = "Master Cycle Zero";
         for (int k = 0; cap[k]; k++) blk->caption[k] = (uint8_t)cap[k];
         blk->provider[0] = 0;
@@ -665,6 +721,9 @@ void mastercycle_attach(void) {
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
             rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt); no riding", FRAME_STEP);
+        if (!rt_inline_host(NPAD_READ, npad_step))
+            rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt): the game still sees "
+                   "the bike's buttons while Link rides", NPAD_READ);
 #endif
         return;
     }
