@@ -464,6 +464,14 @@ static void tipped(Cpu *c, uint64_t body, V3 up, V3 vel, V3 ang, float dt) {
     set_vec(c, FN_SET_ANGVEL, body, 1, w);
 }
 
+// Whether Link may get on from the command he plays: not while climbing, swimming, gliding, falling, jumping or hurt.
+static int can_mount(const char *cmd) {
+    static const char *const no[] = {"Climb", "Swim", "Glide", "Fall", "Jump", "Damage", "Dead", "Sky", "Dive"};
+    for (unsigned i = 0; i < sizeof no / sizeof *no; i++)
+        if (!strncmp(cmd, no[i], strlen(no[i]))) return 0;
+    return 1;
+}
+
 static void drive(Cpu *c, uint64_t actor) {
     static uint64_t last_ns, last_log;
     static int seated, logged_body;
@@ -520,6 +528,19 @@ static void drive(Cpu *c, uint64_t actor) {
     }
     righting = 0, settled = 0;
     V3 fwd_h = v3(fwd.x / fl, 0, fwd.z / fl), right_h = v3(right.x / rl, 0, right.z / rl);
+    // getting on (BotW: A by the bike): within RIDE_NEAR of it, on his feet (not climbing, swimming, gliding, falling,
+    // jumping or hurt), a press of A puts Link on the seat; from then on he is held there as below
+    if (!seated && player && near && pin_link) {
+        static uint64_t prev_a;
+        uint64_t b = 0;
+        int32_t a0, a1, a2, a3;
+        input_poll(&b, &a0, &a1, &a2, &a3);
+        if ((b & BUTTON_A) && !(prev_a & BUTTON_A) && can_mount(as_command(player_as(player)))) {
+            on = 1;
+            rt_log("mastercycle: Link gets on the bike (A)");
+        }
+        prev_a = b;
+    }
     if (on != seated) {
         seated = on;
         speed = dot(vel, fwd_h);
