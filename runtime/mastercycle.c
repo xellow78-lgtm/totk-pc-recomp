@@ -714,9 +714,11 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
 // sampling number, buttons at +8, left stick x, y at +0x10, right stick at +0x18). From there those buttons, the
 // left stick and its direction bits are cleared while mask_until (set each frame by drive while Link is seated) has
 // not passed. The frame step goes on while a menu is open, so drive also stops at once while a screen holds the
-// focus box (menu_ui_focus: the pause menu, the options) or the map is open (menu_ui_open), and gives the game its
-// buttons back there.
+// focus box (menu_ui_focus: the pause menu, the options), and gives the game its buttons back there. The map has no
+// focus box while its cursor roams (and its layout counts as open all the time): there drive sees that the world
+// stands still, the bike not moving for FROZEN_FRAMES frames while its body still has speed.
 #define MASK_HOLD_NS   100000000ull
+#define FROZEN_FRAMES  6   // the physics steps 30 times a second, the frame step up to 60: every other frame stands still anyway
 #define NPAD_MASKED    ((1ull << 0) | (1ull << 1) | (1ull << 4) | (1ull << 6) | (0xfull << 16))   // A, B, the left stick's press, L, its directions
 #define NPAD_B         (1ull << 1)
 static volatile uint64_t mask_until;
@@ -811,8 +813,15 @@ static void drive(Cpu *c, uint64_t actor) {
     uint64_t node = 0;
     static int s_gas, s_brake, s_empty;   // this frame's gas, brake and empty battery, for the sounds
     int s_jump = 0;
-    // (the map has no focus box while its cursor roams, so it is asked for by its layout name)
-    if (menu_ui_focus(screen, sizeof screen, &node) || menu_ui_open("AppMap_00")) {   // a menu is open: the world stands still, the pad is its
+    int focused = menu_ui_focus(screen, sizeof screen, &node);
+    {   // which screen holds the focus box, logged when it changes
+        static char was[48];
+        if (strcmp(was, focused ? screen : "")) {
+            snprintf(was, sizeof was, "%s", focused ? screen : "");
+            rt_log("mastercycle: menu focus: %s", focused ? screen : "none");
+        }
+    }
+    if (focused) {   // a menu is open: the world stands still, the pad is its
         mask_until = 0;
         snd_ride(0, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
         return;
@@ -828,6 +837,19 @@ static void drive(Cpu *c, uint64_t actor) {
     const float *r = (const float *)(uintptr_t)(actor + 0x2c0);
     V3 pos = load3(actor + 0x2b4), right = v3(-r[0], -r[3], -r[6]), up = v3(r[1], r[4], r[7]), fwd = v3(r[2], r[5], r[8]);
     V3 vel = load3(body + 0xf8), ang = load3(body + 0x104);
+    // the world stands still (the map, a cutscene's pause): the body keeps its speed but the bike does not move
+    static V3 last_pos;
+    static int still, frozen;
+    V3 moved = sub(pos, last_pos);
+    last_pos = pos;
+    still = dot(vel, vel) > 4.0f && dot(moved, moved) < 1e-8f ? still + 1 : 0;
+    if (still >= FROZEN_FRAMES && !frozen) frozen = 1, rt_log("mastercycle: the world stands still; the pad goes to the game");
+    else if (!still && frozen) frozen = 0, rt_log("mastercycle: the world moves again");
+    if (frozen) {
+        mask_until = 0;
+        snd_ride(0, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
     if (!finite3(pos) || !finite3(right) || !finite3(up) || !finite3(fwd) || !finite3(vel) || !finite3(ang)) return;
     uint64_t player = player_actor();
     int on = 0, near = 0;
