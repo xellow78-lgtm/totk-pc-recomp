@@ -130,16 +130,17 @@
 #define FN_REQ_TAKE   0x190b0c4     // main, 1.4.3: bool (handle, link, 1, 0): the new actor into the link
 #define FN_LINK_DROP  0x1aff9c      // main, 1.4.3: (link): lets go of a link whose actor is gone (1.2.1 main+0x9de880)
 #define FN_ACTOR_RETIRE 0x63baa8    // main, 1.4.3: (actor, 0): asks the actor to go away (1.2.1 main+0x83aa68)
-// The model's fade, as the game's AI node OneShotStartModelAlphaFadeIn does it (main+0x259c8fc, 1.4.3; the horse's
-// return to a safe place fades it out and in this way): the fade part of the actor's model is [[actor+0x228]+0x280];
-// FN_FADE_MODE(part, 1), part+0xa8 = alpha a frame (1 / FadeFrame), part+0xb4 |= 0xc0, FN_FADE_SET(part, s0 = 0).
-// FN_FADE_SET does nothing until the model is there (FN_FADE_READY(part) & 1), which is some frames after the actor
-// is made, so the fade is started on the first frame the model is ready.
+// The model's alpha, with the calls the game's AI node OneShotStartModelAlphaFadeIn makes (main+0x259c8fc, 1.4.3):
+// the alpha part of the actor's model is [[actor+0x228]+0x280]; FN_FADE_MODE(part, 1) lets the model take an alpha
+// (0: it is solid again), FN_FADE_SET(part, s0 = alpha) sets it. FN_FADE_SET does nothing until the model is there
+// (FN_FADE_READY(part) & 1), some frames after the actor is made. The node then leaves the fade to the game (a rate
+// at part+0xa8, flags 0xc0 at part+0xb4), which showed nothing on the bike, so the bike's alpha is set here every
+// frame instead: clear on the first frame its model is there, solid FADE_IN_NS later.
 #define FN_FADE_MODE  0x8576b4
 #define FN_FADE_SET   0x9e72d0
 #define FN_FADE_READY 0x9e73ac
+#define FADE_IN_NS    1200000000ull // the bike comes out of its warp over this long
 #define FADE_WAIT_NS  3000000000ull // how long the bike's model is waited for
-#define FADE_IN_FRAMES 30           // the bike comes out of its warp over about a second
 #define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
 #define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
@@ -446,24 +447,23 @@ static void fx_step(Cpu *c) {
     }
 }
 
-// The bike's model starts clear and comes in over `frames` of the game's frames (see FN_FADE_MODE). Returns 0 while
-// the model is not there yet (to be tried again next frame), else 1.
-static int model_fade_in(Cpu *c, uint64_t actor, int frames) {
-    if (!RT_V143 || frames < 1) return 1;
+// Sets the bike's model alpha (1: solid, and the model stops taking an alpha). Returns 0 while the model is not
+// there yet, else 1.
+static int model_alpha(Cpu *c, uint64_t actor, float alpha) {
+    if (!RT_V143) return 1;
     uint64_t m = mem_guest_readable(actor + 0x228, 8) ? u64_at(actor + 0x228) : 0;
     uint64_t part = m && !(m & 7) && mem_guest_readable(m + 0x280, 8) ? u64_at(m + 0x280) : 0;
     if (!part || (part & 7) || !mem_guest_readable(part, 0xc0)) return 0;
     if (!(rt_call(c, MOD_MAIN_BASE + FN_FADE_READY, 1, part) & 1)) return 0;
     rt_call(c, MOD_MAIN_BASE + FN_FADE_MODE, 2, part, (uint64_t)1);
-    *(volatile float *)(uintptr_t)(part + 0xa8) = 1.0f / (float)frames;
-    *(volatile uint32_t *)(uintptr_t)(part + 0xb4) |= 0xc0;
-    float zero = 0.0f;
     c->v[0] = 0;
-    memcpy(&c->v[0], &zero, sizeof zero);
+    memcpy(&c->v[0], &alpha, sizeof alpha);
     rt_call(c, MOD_MAIN_BASE + FN_FADE_SET, 1, part);
+    if (alpha >= 1.0f) rt_call(c, MOD_MAIN_BASE + FN_FADE_MODE, 2, part, (uint64_t)0);
     return 1;
 }
-static uint64_t fade_since;   // a made bike whose fade has not started: since when, else 0
+static uint64_t fade_since;   // a made bike that is to fade in: since when it was made, else 0
+static uint64_t fade_from;    // its fade's start (the first frame its model was there), 0 before
 
 // Asks the game for the bike at a place and facing (the request's result is taken in frame_step).
 static void bike_spawn(Cpu *c, const float pos[3], const float rot[9], uint64_t n) {
@@ -1332,7 +1332,7 @@ static void frame_step(Cpu *c) {
                 bike_state = BIKE_LINKED;
                 uint64_t made = bike_actor();
                 int fades = made && !strcmp(blk->name, "MasterCycleZero") && strcmp(fx_arrive, "none");
-                fade_since = fades ? plat_now_ns() : 0;
+                fade_since = fades ? plat_now_ns() : 0, fade_from = 0;
                 if (!warp_ahead) {   // (see APPEAR_LEAD_NS)
                     if (made) fx_show(c, fx_arrive, (const float *)(uintptr_t)(made + 0x2b4));
                     appear_snd_at = fx_state == FX_PENDING ? plat_now_ns() + APPEAR_LEAD_NS : 0;
@@ -1357,15 +1357,21 @@ static void frame_step(Cpu *c) {
             handle_reset();
         } else if (!strcmp(blk->name, "MasterCycleZero")) {
             if (fade_since) {
-                uint64_t waited = plat_now_ns() - fade_since;
-                if (model_fade_in(c, actor, FADE_IN_FRAMES)) {
-                    rt_log("mastercycle: the bike's model fades in (ready after %llu ms)",
-                           (unsigned long long)(waited / 1000000));
-                    fade_since = 0;
-                } else if (waited > FADE_WAIT_NS) {
+                uint64_t now = plat_now_ns();
+                float a = fade_from ? fminf(1.0f, (float)(now - fade_from) / (float)FADE_IN_NS) : 0.0f;
+                if (model_alpha(c, actor, a)) {
+                    if (!fade_from) {
+                        fade_from = now;
+                        rt_log("mastercycle: the bike's model fades in (ready after %llu ms)",
+                               (unsigned long long)((now - fade_since) / 1000000));
+                    } else if (a >= 1.0f) {
+                        rt_log("mastercycle: the bike's model is solid");
+                        fade_since = fade_from = 0;
+                    }
+                } else if (now - fade_since > FADE_WAIT_NS) {
                     rt_log("mastercycle: the bike's model was not ready in %llu s; no fade",
                            FADE_WAIT_NS / 1000000000ull);
-                    fade_since = 0;
+                    fade_since = fade_from = 0;
                 }
             }
             drive(c, actor);
