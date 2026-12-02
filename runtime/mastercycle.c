@@ -133,8 +133,12 @@
 // The model's fade, as the game's AI node OneShotStartModelAlphaFadeIn does it (main+0x259c8fc, 1.4.3; the horse's
 // return to a safe place fades it out and in this way): the fade part of the actor's model is [[actor+0x228]+0x280];
 // FN_FADE_MODE(part, 1), part+0xa8 = alpha a frame (1 / FadeFrame), part+0xb4 |= 0xc0, FN_FADE_SET(part, s0 = 0).
+// FN_FADE_SET does nothing until the model is there (FN_FADE_READY(part) & 1), which is some frames after the actor
+// is made, so the fade is started on the first frame the model is ready.
 #define FN_FADE_MODE  0x8576b4
 #define FN_FADE_SET   0x9e72d0
+#define FN_FADE_READY 0x9e73ac
+#define FADE_WAIT_NS  3000000000ull // how long the bike's model is waited for
 #define FADE_IN_FRAMES 30           // the bike comes out of its warp over about a second
 #define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
@@ -442,15 +446,14 @@ static void fx_step(Cpu *c) {
     }
 }
 
-// The bike's model starts clear and comes in over `frames` of the game's frames (see FN_FADE_MODE).
-static void model_fade_in(Cpu *c, uint64_t actor, int frames) {
-    if (!RT_V143 || frames < 1) return;
+// The bike's model starts clear and comes in over `frames` of the game's frames (see FN_FADE_MODE). Returns 0 while
+// the model is not there yet (to be tried again next frame), else 1.
+static int model_fade_in(Cpu *c, uint64_t actor, int frames) {
+    if (!RT_V143 || frames < 1) return 1;
     uint64_t m = mem_guest_readable(actor + 0x228, 8) ? u64_at(actor + 0x228) : 0;
     uint64_t part = m && !(m & 7) && mem_guest_readable(m + 0x280, 8) ? u64_at(m + 0x280) : 0;
-    if (!part || (part & 7) || !mem_guest_readable(part, 0xc0)) {
-        rt_log("mastercycle: no fade part on the bike's model (%#llx)", (unsigned long long)part);
-        return;
-    }
+    if (!part || (part & 7) || !mem_guest_readable(part, 0xc0)) return 0;
+    if (!(rt_call(c, MOD_MAIN_BASE + FN_FADE_READY, 1, part) & 1)) return 0;
     rt_call(c, MOD_MAIN_BASE + FN_FADE_MODE, 2, part, (uint64_t)1);
     *(volatile float *)(uintptr_t)(part + 0xa8) = 1.0f / (float)frames;
     *(volatile uint32_t *)(uintptr_t)(part + 0xb4) |= 0xc0;
@@ -458,7 +461,9 @@ static void model_fade_in(Cpu *c, uint64_t actor, int frames) {
     c->v[0] = 0;
     memcpy(&c->v[0], &zero, sizeof zero);
     rt_call(c, MOD_MAIN_BASE + FN_FADE_SET, 1, part);
+    return 1;
 }
+static uint64_t fade_since;   // a made bike whose fade has not started: since when, else 0
 
 // Asks the game for the bike at a place and facing (the request's result is taken in frame_step).
 static void bike_spawn(Cpu *c, const float pos[3], const float rot[9], uint64_t n) {
@@ -1326,8 +1331,8 @@ static void frame_step(Cpu *c) {
             else {
                 bike_state = BIKE_LINKED;
                 uint64_t made = bike_actor();
-                if (made && !strcmp(blk->name, "MasterCycleZero") && strcmp(fx_arrive, "none"))
-                    model_fade_in(c, made, FADE_IN_FRAMES);
+                int fades = made && !strcmp(blk->name, "MasterCycleZero") && strcmp(fx_arrive, "none");
+                fade_since = fades ? plat_now_ns() : 0;
                 if (!warp_ahead) {   // (see APPEAR_LEAD_NS)
                     if (made) fx_show(c, fx_arrive, (const float *)(uintptr_t)(made + 0x2b4));
                     appear_snd_at = fx_state == FX_PENDING ? plat_now_ns() + APPEAR_LEAD_NS : 0;
@@ -1351,6 +1356,18 @@ static void frame_step(Cpu *c) {
             rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);   // as the plugin's Wolf Link, +0x69234
             handle_reset();
         } else if (!strcmp(blk->name, "MasterCycleZero")) {
+            if (fade_since) {
+                uint64_t waited = plat_now_ns() - fade_since;
+                if (model_fade_in(c, actor, FADE_IN_FRAMES)) {
+                    rt_log("mastercycle: the bike's model fades in (ready after %llu ms)",
+                           (unsigned long long)(waited / 1000000));
+                    fade_since = 0;
+                } else if (waited > FADE_WAIT_NS) {
+                    rt_log("mastercycle: the bike's model was not ready in %llu s; no fade",
+                           FADE_WAIT_NS / 1000000000ull);
+                    fade_since = 0;
+                }
+            }
             drive(c, actor);
         }
     }
