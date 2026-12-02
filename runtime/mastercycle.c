@@ -408,8 +408,14 @@ static void fx_step(Cpu *c) {
             rt_call(c, MOD_MAIN_BASE + FN_REQ_TAKE, 4, guest(blk->fx_handle), guest(blk->fx_handle) + 8, (uint64_t)1,
                     (uint64_t)0);
             if (*(int32_t *)(blk->fx_handle + 0x18) == -1) fx_state = FX_NONE, rt_log("mastercycle: the effect was not made");
-            else fx_state = FX_OUT, fx_since = plat_now_ns();
+            else {
+                rt_log("mastercycle: the effect %s is out after %llu ms (id %d)", blk->fx_name,
+                       (unsigned long long)((plat_now_ns() - fx_since) / 1000000), *(int32_t *)(blk->fx_handle + 0x18));
+                fx_state = FX_OUT, fx_since = plat_now_ns();
+            }
         } else if (plat_now_ns() - fx_since > FX_LIFE_NS) {
+            rt_log("mastercycle: the effect %s was not made in %llu s; given up", blk->fx_name,
+                   FX_LIFE_NS / 1000000000ull);
             fx_state = FX_NONE;
             fx_end(c);
         }
