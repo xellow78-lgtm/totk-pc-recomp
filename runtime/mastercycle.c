@@ -130,6 +130,12 @@
 #define FN_REQ_TAKE   0x190b0c4     // main, 1.4.3: bool (handle, link, 1, 0): the new actor into the link
 #define FN_LINK_DROP  0x1aff9c      // main, 1.4.3: (link): lets go of a link whose actor is gone (1.2.1 main+0x9de880)
 #define FN_ACTOR_RETIRE 0x63baa8    // main, 1.4.3: (actor, 0): asks the actor to go away (1.2.1 main+0x83aa68)
+// The model's fade, as the game's AI node OneShotStartModelAlphaFadeIn does it (main+0x259c8fc, 1.4.3; the horse's
+// return to a safe place fades it out and in this way): the fade part of the actor's model is [[actor+0x228]+0x280];
+// FN_FADE_MODE(part, 1), part+0xa8 = alpha a frame (1 / FadeFrame), part+0xb4 |= 0xc0, FN_FADE_SET(part, s0 = 0).
+#define FN_FADE_MODE  0x8576b4
+#define FN_FADE_SET   0x9e72d0
+#define FADE_IN_FRAMES 30           // the bike comes out of its warp over about a second
 #define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
 #define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
@@ -434,6 +440,24 @@ static void fx_step(Cpu *c) {
     } else if (fx_state == FX_OUT && plat_now_ns() - fx_since > FX_LIFE_NS) {
         fx_end(c);
     }
+}
+
+// The bike's model starts clear and comes in over `frames` of the game's frames (see FN_FADE_MODE).
+static void model_fade_in(Cpu *c, uint64_t actor, int frames) {
+    if (!RT_V143 || frames < 1) return;
+    uint64_t m = mem_guest_readable(actor + 0x228, 8) ? u64_at(actor + 0x228) : 0;
+    uint64_t part = m && !(m & 7) && mem_guest_readable(m + 0x280, 8) ? u64_at(m + 0x280) : 0;
+    if (!part || (part & 7) || !mem_guest_readable(part, 0xc0)) {
+        rt_log("mastercycle: no fade part on the bike's model (%#llx)", (unsigned long long)part);
+        return;
+    }
+    rt_call(c, MOD_MAIN_BASE + FN_FADE_MODE, 2, part, (uint64_t)1);
+    *(volatile float *)(uintptr_t)(part + 0xa8) = 1.0f / (float)frames;
+    *(volatile uint32_t *)(uintptr_t)(part + 0xb4) |= 0xc0;
+    float zero = 0.0f;
+    c->v[0] = 0;
+    memcpy(&c->v[0], &zero, sizeof zero);
+    rt_call(c, MOD_MAIN_BASE + FN_FADE_SET, 1, part);
 }
 
 // Asks the game for the bike at a place and facing (the request's result is taken in frame_step).
@@ -1302,6 +1326,8 @@ static void frame_step(Cpu *c) {
             else {
                 bike_state = BIKE_LINKED;
                 uint64_t made = bike_actor();
+                if (made && !strcmp(blk->name, "MasterCycleZero") && strcmp(fx_arrive, "none"))
+                    model_fade_in(c, made, FADE_IN_FRAMES);
                 if (!warp_ahead) {   // (see APPEAR_LEAD_NS)
                     if (made) fx_show(c, fx_arrive, (const float *)(uintptr_t)(made + 0x2b4));
                     appear_snd_at = fx_state == FX_PENDING ? plat_now_ns() + APPEAR_LEAD_NS : 0;
