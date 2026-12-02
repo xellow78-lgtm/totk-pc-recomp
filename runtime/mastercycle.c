@@ -139,7 +139,12 @@
 #define FN_FADE_MODE  0x8576b4
 #define FN_FADE_SET   0x9e72d0
 #define FN_FADE_READY 0x9e73ac
-#define FADE_IN_NS    1200000000ull // the bike comes out of its warp over this long
+// The same part carries the game's warp look (what its AI node ExecuteSetModelWarpEffect drives, main+0xf36e48:
+// Link's and other models' dissolve when they warp): the amount at part+0x50, 1 fully warped away, 0 the plain model,
+// with bit 0x20000000 at part+0xac telling the model it changed. The bike comes out of it over WARP_IN_NS, and
+// its alpha comes up over the shorter FADE_IN_NS, so a model whose materials do not show the warp still fades in.
+#define FADE_IN_NS    400000000ull
+#define WARP_IN_NS    1200000000ull
 #define FADE_WAIT_NS  3000000000ull // how long the bike's model is waited for
 #define FN_SET_LINVEL 0x567750      // main, 1.4.3: (body, &vec3)
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
@@ -461,6 +466,16 @@ static int model_alpha(Cpu *c, uint64_t actor, float alpha) {
     rt_call(c, MOD_MAIN_BASE + FN_FADE_SET, 1, part);
     if (alpha >= 1.0f) rt_call(c, MOD_MAIN_BASE + FN_FADE_MODE, 2, part, (uint64_t)0);
     return 1;
+}
+// Sets the warp amount of the bike's model (see WARP_IN_NS).
+static void model_warp(uint64_t actor, float amount) {
+    if (!RT_V143) return;
+    uint64_t m = mem_guest_readable(actor + 0x228, 8) ? u64_at(actor + 0x228) : 0;
+    uint64_t part = m && !(m & 7) && mem_guest_readable(m + 0x280, 8) ? u64_at(m + 0x280) : 0;
+    if (!part || (part & 7) || !mem_guest_readable(part, 0xc0)) return;
+    if (*(volatile float *)(uintptr_t)(part + 0x50) == amount) return;
+    *(volatile float *)(uintptr_t)(part + 0x50) = amount;
+    *(volatile uint32_t *)(uintptr_t)(part + 0xac) |= 0x20000000;
 }
 static uint64_t fade_since;   // a made bike that is to fade in: since when it was made, else 0
 static uint64_t fade_from;    // its fade's start (the first frame its model was there), 0 before
@@ -1359,12 +1374,14 @@ static void frame_step(Cpu *c) {
             if (fade_since) {
                 uint64_t now = plat_now_ns();
                 float a = fade_from ? fminf(1.0f, (float)(now - fade_from) / (float)FADE_IN_NS) : 0.0f;
+                float w = fade_from ? fmaxf(0.0f, 1.0f - (float)(now - fade_from) / (float)WARP_IN_NS) : 1.0f;
                 if (model_alpha(c, actor, a)) {
+                    model_warp(actor, w);
                     if (!fade_from) {
                         fade_from = now;
                         rt_log("mastercycle: the bike's model fades in (ready after %llu ms)",
                                (unsigned long long)((now - fade_since) / 1000000));
-                    } else if (a >= 1.0f) {
+                    } else if (a >= 1.0f && w <= 0.0f) {
                         rt_log("mastercycle: the bike's model is solid");
                         fade_since = fade_from = 0;
                     }
