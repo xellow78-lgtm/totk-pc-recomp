@@ -111,9 +111,9 @@
 #define BB_SET_FLOAT  0xa8          // the AS blackboard's vtable slot: (bb, &name, s0)
 #define MAIN_TEXT_END 0x2bb9c00     // main, 1.4.3: the end of .text (a vtable entry outside it is not called)
 #define RIDE_NEAR     3.0f          // metres from the bike's origin within which Link's riding poses are the bike's
-// Link on the saddle: the bike has no steering-stick seat any more (the ridable component that held him there is
-// taken out of its pack so he can fight), so while he sits his actor is put where he stands on top of the seat and
-// turned with the bike every frame. The mod's seat point, bone Saddle_Root (Body_1 0, 0.875, 0.109 plus 0, 0.348,
+// Link on the saddle, for the bike pack without its steering-stick seat (the ridable component taken out so he could
+// fight; TOTK_MASTER_CYCLE_PIN=1): while he sits his actor is put where he stands on top of the seat and turned with
+// the bike every frame. The mod's seat point, bone Saddle_Root (Body_1 0, 0.875, 0.109 plus 0, 0.348,
 // -0.134 in Model/Motorcycle.Motorcycle.bfres) with the RidableParam's SaddleOffset (0, -0.13, 0.02), lies inside
 // the bike's collision, which the ridable seat used to switch off for its rider; held there, his collision jammed the
 // bike and the game ran at a tenth of its speed. So he is held at STAND_*, where he came to rest standing on the seat
@@ -354,7 +354,9 @@ static uint64_t main_body(uint64_t actor) {
 }
 
 static float drive_vmax = DRIVE_VMAX;
-static int pin_link = 1;   // TOTK_MASTER_CYCLE_PIN=0: Link is left where and as he stands on the bike
+// TOTK_MASTER_CYCLE_PIN=1: Link is held on the seat and gets on with A (for the bike pack without its steering-stick
+// seat). Off by default: the mod's pack has that seat, which holds him itself and fights any other placing.
+static int pin_link = 0;
 
 static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
     float *p = blk->vec[slot];
@@ -395,8 +397,9 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
     rt_call(c, fn, 2, bb, guest(&blk->bb_name[which]));
 }
 
-// While Link sits on the bike the game must not see the bike's own controls: the left stick would walk him off the
-// seat, B make him sprint, A talk or pick up, L open the ability wheel. The inline point at main+0x47afac is where the
+// While Link sits on the bike the game must not see the bike's own controls: the left stick would steer him, B let go
+// of the seat (except while the bike stands still, so B still gets him off), A talk or pick up, L open the ability
+// wheel. The inline point at main+0x47afac is where the
 // game's controller read (main+0x47aec0) arrives after any of its nn::hid::GetNpadStates calls (main+0x47afa4 and
 // the four after it, one per controller style); x22 is then the array of the 16 states just read (0x28 bytes each:
 // sampling number, buttons at +8, left stick x, y at +0x10, right stick at +0x18). From there those buttons, the
@@ -405,7 +408,9 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
 // focus box (menu_ui_focus: the pause menu, the map, the options), and gives the game its buttons back there.
 #define MASK_HOLD_NS   100000000ull
 #define NPAD_MASKED    ((1ull << 0) | (1ull << 1) | (1ull << 6) | (0xfull << 16))   // A, B, L, left stick directions
+#define NPAD_B         (1ull << 1)
 static volatile uint64_t mask_until;
+static volatile int let_b_through;   // set by drive while the bike stands still: B lets go of the seat (gets off)
 
 static void npad_step(Cpu *c) {
     if (!mask_until || plat_now_ns() > mask_until) return;
@@ -413,7 +418,7 @@ static void npad_step(Cpu *c) {
     if (!st || (st & 7) || !mem_guest_readable(st, 16 * 0x28)) return;
     for (int i = 0; i < 16; i++) {
         uint64_t e = st + (uint64_t)i * 0x28;
-        *(volatile uint64_t *)(uintptr_t)(e + 8) &= ~NPAD_MASKED;
+        *(volatile uint64_t *)(uintptr_t)(e + 8) &= ~(let_b_through ? NPAD_MASKED & ~NPAD_B : NPAD_MASKED);
         *(volatile uint64_t *)(uintptr_t)(e + 0x10) = 0;   // left stick x and y
     }
 }
@@ -698,6 +703,9 @@ static void drive(Cpu *c, uint64_t actor) {
     int trick = airborne ? 4 : wheelie ? 1 : drifting ? (steer < 0 ? 2 : 3) : 0;
     (void)near;
     if (player) ride_pose(c, player, seated, seated, dot(vel, fwd_h), trick);
+    // standing still, B goes to the game, which lets Link off the steering-stick seat as on any Zonai vehicle;
+    // while it moves B is the brake and drift
+    let_b_through = fabsf(dot(vel, fwd_h)) < 1.0f && fabsf(speed) < 1.0f;
     if (seated) mask_until = plat_now_ns() + MASK_HOLD_NS;
 
     if (seated && now - last_log > 2000000000ull) {
@@ -785,7 +793,7 @@ void mastercycle_attach(void) {
         const char *v = cfg_get("TOTK_MASTER_CYCLE_SPEED");
         if (v && atof(v) >= 5 && atof(v) <= 60) drive_vmax = (float)atof(v);
         const char *pin = cfg_get("TOTK_MASTER_CYCLE_PIN");
-        if (pin && !strcmp(pin, "0")) pin_link = 0;
+        if (pin && !strcmp(pin, "1")) pin_link = 1;
         const char *d = cfg_get("TOTK_MASTER_CYCLE_DRIVE");
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
