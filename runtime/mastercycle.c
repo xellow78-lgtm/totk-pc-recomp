@@ -714,7 +714,8 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
 // sampling number, buttons at +8, left stick x, y at +0x10, right stick at +0x18). From there those buttons, the
 // left stick and its direction bits are cleared while mask_until (set each frame by drive while Link is seated) has
 // not passed. The frame step goes on while a menu is open, so drive also stops at once while a screen holds the
-// focus box (menu_ui_focus: the pause menu, the map, the options), and gives the game its buttons back there.
+// focus box (menu_ui_focus: the pause menu, the options) or the map is open (menu_ui_open), and gives the game its
+// buttons back there.
 #define MASK_HOLD_NS   100000000ull
 #define NPAD_MASKED    ((1ull << 0) | (1ull << 1) | (1ull << 4) | (1ull << 6) | (0xfull << 16))   // A, B, the left stick's press, L, its directions
 #define NPAD_B         (1ull << 1)
@@ -810,7 +811,8 @@ static void drive(Cpu *c, uint64_t actor) {
     uint64_t node = 0;
     static int s_gas, s_brake, s_empty;   // this frame's gas, brake and empty battery, for the sounds
     int s_jump = 0;
-    if (menu_ui_focus(screen, sizeof screen, &node)) {   // a menu is open: the world stands still, the pad is its
+    // (the map has no focus box while its cursor roams, so it is asked for by its layout name)
+    if (menu_ui_focus(screen, sizeof screen, &node) || menu_ui_open("AppMap_00")) {   // a menu is open: the world stands still, the pad is its
         mask_until = 0;
         snd_ride(0, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
         return;
