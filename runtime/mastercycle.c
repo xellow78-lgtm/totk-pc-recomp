@@ -112,9 +112,11 @@
 #define MAIN_TEXT_END 0x2bb9c00     // main, 1.4.3: the end of .text (a vtable entry outside it is not called)
 #define RIDE_NEAR     3.0f          // metres from the bike's origin within which Link's riding poses are the bike's
 // Link on the saddle: the bike has no steering-stick seat any more (the ridable component that held him there is
-// taken out of its pack so he can fight), so while he sits his actor is put on the saddle and turned with the bike
-// every frame. The point is the mod's seat: bone Saddle_Root (Body_1 0, 0.875, 0.109 plus 0, 0.348, -0.134 in the
-// bike's model, Model/Motorcycle.Motorcycle.bfres) with the RidableParam's SaddleOffset (0, -0.13, 0.02).
+// taken out of its pack so he can fight), so while he sits his actor is turned with the bike every frame. Putting him
+// on the mod's seat point as well (TOTK_MASTER_CYCLE_PIN=2) is off by default: that point, bone Saddle_Root (Body_1
+// 0, 0.875, 0.109 plus 0, 0.348, -0.134 in Model/Motorcycle.Motorcycle.bfres) with the RidableParam's SaddleOffset
+// (0, -0.13, 0.02), lies inside the bike's collision, which the ridable seat used to switch off for its rider; held
+// there, his collision jammed the bike (it stopped moving) and the game ran at a tenth of its speed.
 #define SADDLE_UP     1.093f
 #define SADDLE_FWD    (-0.005f)
 #define JUMP_OFF_NS   1000000000ull // after Link jumps off (his Jump command) he is not taken back for this long
@@ -348,7 +350,7 @@ static uint64_t main_body(uint64_t actor) {
 }
 
 static float drive_vmax = DRIVE_VMAX;
-static int pin_link = 1;   // TOTK_MASTER_CYCLE_PIN=0: Link is not put on the saddle (he rides where he stands)
+static int pin_link = 1;   // TOTK_MASTER_CYCLE_PIN: 0 Link is left as he stands, 1 turned with the bike, 2 also placed
 
 static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
     float *p = blk->vec[slot];
@@ -520,8 +522,8 @@ static void drive(Cpu *c, uint64_t actor) {
         rt_log("mastercycle: Link %s the bike", on ? "sits on" : "is off");
     }
     if (seated && player && pin_link) {
-        // Link's actor on the saddle, facing where the bike faces (yaw only: he leans in his poses); the distance
-        // he had moved from where he was put the frame before is logged now and then, to see that it holds
+        // Link's actor facing where the bike faces (yaw only: he leans in his poses), and with PIN=2 on the seat
+        // point; his distance from that point is logged now and then
         V3 at = add(add(pos, mul(up, SADDLE_UP)), mul(fwd, SADDLE_FWD));
         static uint64_t pin_log;
         if (now - pin_log > 2000000000ull) {
@@ -531,7 +533,7 @@ static void drive(Cpu *c, uint64_t actor) {
         }
         float *lp = (float *)(uintptr_t)(player + 0x2b4), *lr = (float *)(uintptr_t)(player + 0x2c0);
         if (mem_guest_readable(player + 0x2b4, 0x30)) {
-            lp[0] = at.x, lp[1] = at.y, lp[2] = at.z;
+            if (pin_link == 2) lp[0] = at.x, lp[1] = at.y, lp[2] = at.z;
             V3 x = v3(fwd_h.z, 0, -fwd_h.x);   // his left: up x forward
             lr[0] = x.x, lr[1] = 0, lr[2] = fwd_h.x;
             lr[3] = 0,   lr[4] = 1, lr[5] = 0;
@@ -756,7 +758,7 @@ void mastercycle_attach(void) {
         const char *v = cfg_get("TOTK_MASTER_CYCLE_SPEED");
         if (v && atof(v) >= 5 && atof(v) <= 60) drive_vmax = (float)atof(v);
         const char *pin = cfg_get("TOTK_MASTER_CYCLE_PIN");
-        if (pin && !strcmp(pin, "0")) pin_link = 0;
+        if (pin && (!strcmp(pin, "0") || !strcmp(pin, "2"))) pin_link = atoi(pin);
         const char *d = cfg_get("TOTK_MASTER_CYCLE_DRIVE");
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
