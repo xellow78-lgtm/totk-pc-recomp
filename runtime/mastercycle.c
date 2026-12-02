@@ -477,7 +477,8 @@ static void model_warp(uint64_t actor, float amount) {
     *(volatile float *)(uintptr_t)(part + 0x50) = amount;
     *(volatile uint32_t *)(uintptr_t)(part + 0xac) |= 0x20000000;
 }
-static int warp_test;         // TOTK_MASTER_CYCLE_WARP_TEST
+#define LINK_WARP_HINT 0.004f
+static int warp_test;         // TOTK_MASTER_CYCLE_WARP_TEST (1, 2)
 static uint64_t fade_since;   // a made bike that is to fade in: since when it was made, else 0
 static uint64_t fade_from;    // its fade's start (the first frame its model was there), 0 before
 
@@ -1378,13 +1379,16 @@ static void frame_step(Cpu *c) {
                 float w = fade_from ? fmaxf(0.0f, 1.0f - (float)(now - fade_from) / (float)WARP_IN_NS) : 1.0f;
                 if (model_alpha(c, actor, a)) {
                     model_warp(actor, w);
-                    // TOTK_MASTER_CYCLE_WARP_TEST=1: Link's own model gets the same warp amount, three times as
-                    // slowly, to tell a model that does not show the warp from a warp amount that does nothing.
+                    // The bike showed the warp only in the run where Link's own model had a warp amount too
+                    // (TOTK_MASTER_CYCLE_WARP_TEST=1: the same amount as the bike's, three times as slowly, and
+                    // both dissolved). TOTK_MASTER_CYCLE_WARP_TEST=2 asks whether Link's amount only has to be
+                    // above zero: he gets LINK_WARP_HINT while the bike comes out of its warp, then 0.
                     if (warp_test) {
                         uint64_t pl = player_actor();
                         float t = (float)(now - (fade_from ? fade_from : now)) / (float)(3 * WARP_IN_NS);
-                        if (pl) model_warp(pl, fmaxf(0.0f, 1.0f - t));
-                        if (t < 1.0f) w = fmaxf(w, 0.001f);   // keeps this block running until Link is whole again
+                        if (pl && warp_test == 1) model_warp(pl, fmaxf(0.0f, 1.0f - t));
+                        if (pl && warp_test == 2) model_warp(pl, w > 0.0f ? LINK_WARP_HINT : 0.0f);
+                        if (warp_test == 1 && t < 1.0f) w = fmaxf(w, 0.001f);   // runs until Link is whole again
                     }
                     if (!fade_from) {
                         fade_from = now;
@@ -1469,7 +1473,7 @@ void mastercycle_attach(void) {
         else if (!rt_inline_host(FRAME_STEP, frame_step))
             rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt); no riding", FRAME_STEP);
         const char *wt = cfg_get("TOTK_MASTER_CYCLE_WARP_TEST");
-        warp_test = wt && *wt == '1';
+        warp_test = wt && (*wt == '1' || *wt == '2') ? *wt - '0' : 0;
         if (warp_test) rt_log("mastercycle: warp test on (Link's model takes the warp amount with the bike's)");
         const char *fight = cfg_get("TOTK_MASTER_CYCLE_FIGHT");
         if (fight && !strcmp(fight, "1")) {
