@@ -65,9 +65,20 @@
 // [[[[actor+0x228]+0x40]+0x18]+0x18], and its vtable slot 0xa8 (main+0x29390f0 for this class) takes (blackboard,
 // &name pointer, s0 = value) and looks the name up, so a sequence without the floats leaves them unset and harmless.
 //
+// Energy: riding spends Link's Zonai battery the way a Zonai device does. The battery is component 0x1f of the Player
+// module's list (main+0x89f9b0(module, 0x1f) gives its holder, whose first virtual takes the type main+0xc1ee50
+// returns; the game's energy gauge reads it so, main+0x20e45ac). In it: +0x50 bit 0 the battery ran empty and is
+// recharging (set and cleared by its own step, main+0x782158), +0x54 the energy left, +0x58 the extra energy (one
+// battery cell is 3000). main+0x1cce94c(component + 0x18) returns the full charge and main+0x1fa4ca8(component, s0 =
+// energy a second) spends, the call a Zonai device makes every frame it runs (main+0x9fb718); it does nothing before
+// Link has a battery. While Link sits on the bike and it has gas or moves, it spends a full charge in BATTERY_S
+// seconds (BotW's FullEnergyLastSec for the bike, 360); with the battery empty it has no gas until the game has
+// recharged it.
+//
 // TOTK_MASTER_CYCLE=0: no wedge. TOTK_MASTER_CYCLE_ACTOR=<name>: the wedge summons that actor instead (no riding).
 // TOTK_MASTER_CYCLE_DRIVE=0: the bike is summoned but not driven or held upright. TOTK_MASTER_CYCLE_SPEED=<m/s>:
-// its top speed (5 to 60).
+// its top speed (5 to 60). TOTK_MASTER_CYCLE_BATTERY=<seconds>: how long a full battery lasts (30 to 3600; 0: riding
+// spends none).
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -107,6 +118,12 @@
 #define FN_SET_ANGVEL 0x25a1f0      // main, 1.4.3: (body, &vec3)
 #define FRAME_STEP    0x2daa20      // main, 1.4.3: the inline point (patches-v143.txt)
 #define NPAD_READ     0x47afac      // main, 1.4.3: the controller read's inline point (patches-v143.txt, npad_step)
+#define FN_COMPONENT  0x89f9b0      // main, 1.4.3: (Player module, index): the holder of that component
+#define FN_ENERGY_TYPE 0xc1ee50     // main, 1.4.3: (): the energy component's type
+#define FN_ENERGY_MAX 0x1cce94c     // main, 1.4.3: float (component + 0x18): the full charge
+#define FN_ENERGY_USE 0x1fa4ca8     // main, 1.4.3: (component, s0 = energy a second), once a frame
+#define ENERGY_SLOT   0x1f
+#define BATTERY_S     360.0f        // BotW: GameROMMotorcycle FullEnergyLastSec
 #define PENDING_NS    15000000000ull   // a request that has not finished by then is given up
 #define BB_SET_FLOAT  0xa8          // the AS blackboard's vtable slot: (bb, &name, s0)
 #define MAIN_TEXT_END 0x2bb9c00     // main, 1.4.3: the end of .text (a vtable entry outside it is not called)
@@ -358,6 +375,40 @@ static float drive_vmax = DRIVE_VMAX;
 // seat). Off by default: the mod's pack has that seat, which holds him itself and fights any other placing.
 static int pin_link = 0;
 
+static float battery_s = BATTERY_S;
+
+// Link's battery component, 0 while there is none.
+static uint64_t battery(Cpu *c) {
+    uint64_t module = MOD_MAIN_BASE + PLAYER_ROOT;
+    if (!mem_guest_readable(module, 8) || !(module = u64_at(module)) || !mem_guest_readable(module + 0x468, 8)) return 0;
+    uint64_t holder = rt_call(c, MOD_MAIN_BASE + FN_COMPONENT, 2, module, (uint64_t)ENERGY_SLOT);
+    if (!holder || (holder & 7) || !mem_guest_readable(holder, 8)) return 0;
+    uint64_t vt = u64_at(holder), fn = vt && mem_guest_readable(vt, 8) ? u64_at(vt) : 0;
+    if (fn < MOD_MAIN_BASE || fn >= MOD_MAIN_BASE + MAIN_TEXT_END || (fn & 3)) return 0;
+    uint64_t type = rt_call(c, MOD_MAIN_BASE + FN_ENERGY_TYPE, 0);
+    uint64_t comp = rt_call(c, fn, 2, holder, type);
+    return comp && !(comp & 7) && mem_guest_readable(comp, 0xf0) ? comp : 0;
+}
+
+static float f32_at(uint64_t a) { return *(volatile float *)(uintptr_t)a; }
+
+// The battery ran empty and has not recharged yet, or holds nothing.
+static int battery_empty(uint64_t comp) {
+    return (*(volatile uint8_t *)(uintptr_t)(comp + 0x50) & 1) || f32_at(comp + 0x54) + f32_at(comp + 0x58) <= 0;
+}
+
+// Spends this frame's share of a full charge in battery_s seconds.
+static void battery_use(Cpu *c, uint64_t comp) {
+    rt_call(c, MOD_MAIN_BASE + FN_ENERGY_MAX, 1, comp + 0x18);
+    float full;
+    memcpy(&full, &c->v[0], sizeof full);
+    if (!(full > 0) || full > 1e6f) return;
+    float rate = full / battery_s;
+    c->v[0] = 0;
+    memcpy(&c->v[0], &rate, sizeof rate);
+    rt_call(c, MOD_MAIN_BASE + FN_ENERGY_USE, 1, comp);
+}
+
 static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
     float *p = blk->vec[slot];
     p[0] = v.x, p[1] = v.y, p[2] = v.z, p[3] = 0;
@@ -594,6 +645,12 @@ static void drive(Cpu *c, uint64_t actor) {
         float stick_up = ly / 32767.0f, stick_down = -stick_up;
         // throttle 0..1: A is full, else the stick forward past a small dead zone
         float throttle = (buttons & BUTTON_A) ? 1.0f : stick_up > 0.15f ? fminf(1.0f, (stick_up - 0.15f) / 0.7f) : 0;
+        // the battery: empty, the bike has no gas (it coasts and brakes) until the game has recharged it
+        static int dead;
+        uint64_t cell = battery_s > 0 ? battery(c) : 0;
+        int empty = cell && battery_empty(cell);
+        if (empty != dead) dead = empty, rt_log("mastercycle: the battery %s", empty ? "is empty: no gas" : "is back");
+        if (empty) throttle = 0;
         int gas = throttle > 0, a_held = (buttons & BUTTON_A) != 0;
         int brake = (buttons & BUTTON_B) || (!a_held && stick_down > 0.5f);
         float actual = dot(vel, fwd_h);
@@ -622,6 +679,7 @@ static void drive(Cpu *c, uint64_t actor) {
         else speed -= (speed > 0 ? 1.f : -1.f) * fminf(fabsf(speed), DRIVE_COAST * dt);
         if (speed > drive_vmax) speed = drive_vmax;
         if (speed < -DRIVE_VREV) speed = -DRIVE_VREV;
+        if (cell && !empty && (gas || fabsf(actual) > 1.0f)) battery_use(c, cell);
         // the sign of the yaw (about +y) that swings the nose toward the bike's right
         float toward_right = dot(v3(fwd_h.z, 0, -fwd_h.x), right_h) >= 0 ? 1.f : -1.f;
         float grip = fminf(1.0f, fabsf(speed) / 3.0f);
@@ -792,6 +850,9 @@ void mastercycle_attach(void) {
 #ifdef RT_INLINE_COUNT
         const char *v = cfg_get("TOTK_MASTER_CYCLE_SPEED");
         if (v && atof(v) >= 5 && atof(v) <= 60) drive_vmax = (float)atof(v);
+        const char *bat = cfg_get("TOTK_MASTER_CYCLE_BATTERY");
+        if (bat && !strcmp(bat, "0")) battery_s = 0;
+        else if (bat && atof(bat) >= 30 && atof(bat) <= 3600) battery_s = (float)atof(bat);
         const char *pin = cfg_get("TOTK_MASTER_CYCLE_PIN");
         if (pin && !strcmp(pin, "1")) pin_link = 1;
         const char *d = cfg_get("TOTK_MASTER_CYCLE_DRIVE");
