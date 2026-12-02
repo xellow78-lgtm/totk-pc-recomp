@@ -111,6 +111,13 @@
 #define BB_SET_FLOAT  0xa8          // the AS blackboard's vtable slot: (bb, &name, s0)
 #define MAIN_TEXT_END 0x2bb9c00     // main, 1.4.3: the end of .text (a vtable entry outside it is not called)
 #define RIDE_NEAR     3.0f          // metres from the bike's origin within which Link's riding poses are the bike's
+// Link on the saddle: the bike has no steering-stick seat any more (the ridable component that held him there is
+// taken out of its pack so he can fight), so while he sits his actor is put on the saddle and turned with the bike
+// every frame. The point is the mod's seat: bone Saddle_Root (Body_1 0, 0.875, 0.109 plus 0, 0.348, -0.134 in the
+// bike's model, Model/Motorcycle.Motorcycle.bfres) with the RidableParam's SaddleOffset (0, -0.13, 0.02).
+#define SADDLE_UP     1.093f
+#define SADDLE_FWD    (-0.005f)
+#define JUMP_OFF_NS   1000000000ull // after Link jumps off (his Jump command) he is not taken back for this long
 
 // Seated: Link's position in the bike's frame (right, up, forward from the bike's origin), metres.
 #define SEAT_SIDE     0.45f
@@ -341,6 +348,7 @@ static uint64_t main_body(uint64_t actor) {
 }
 
 static float drive_vmax = DRIVE_VMAX;
+static int pin_link = 1;   // TOTK_MASTER_CYCLE_PIN=0: Link is not put on the saddle (he rides where he stands)
 
 static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
     float *p = blk->vec[slot];
@@ -387,7 +395,8 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
 // the four after it, one per controller style); x22 is then the array of the 16 states just read (0x28 bytes each:
 // sampling number, buttons at +8, left stick x, y at +0x10, right stick at +0x18). From there those buttons, the
 // left stick and its direction bits are cleared while mask_until (set each frame by drive while Link is seated) has
-// not passed, so a paused game, where the frame step stops, gets its buttons back within MASK_HOLD_NS.
+// not passed. The frame step goes on while a menu is open, so drive also stops at once while a screen holds the
+// focus box (menu_ui_focus: the pause menu, the map, the options), and gives the game its buttons back there.
 #define MASK_HOLD_NS   100000000ull
 #define NPAD_MASKED    ((1ull << 0) | (1ull << 1) | (1ull << 6) | (0xfull << 16))   // A, B, L, left stick directions
 static volatile uint64_t mask_until;
@@ -463,6 +472,12 @@ static void drive(Cpu *c, uint64_t actor) {
     last_ns = now;
     if (dt < 1.0f / 240) dt = 1.0f / 240;
     if (dt > 1.0f / 15) dt = 1.0f / 15;
+    char screen[48];
+    uint64_t node = 0;
+    if (menu_ui_focus(screen, sizeof screen, &node)) {   // a menu is open: the world stands still, the pad is its
+        mask_until = 0;
+        return;
+    }
     uint64_t body = main_body(actor);
     if (!body) {
         if (!logged_body)
@@ -483,6 +498,10 @@ static void drive(Cpu *c, uint64_t actor) {
         on = finite3(d) && fabsf(sx) < SEAT_SIDE && sy > SEAT_UP_MIN && sy < SEAT_UP_MAX && sz > SEAT_BACK &&
              sz < SEAT_FRONT;
         near = finite3(d) && dot(d, d) < RIDE_NEAR * RIDE_NEAR;
+        // his own jump (X) takes him off; the saddle does not take him back for JUMP_OFF_NS
+        static uint64_t off_until;
+        if (seated && !strncmp(as_command(player_as(player)), "Jump", 4)) off_until = now + JUMP_OFF_NS;
+        if (now < off_until) on = 0;
     }
     float fl = sqrtf(fwd.x * fwd.x + fwd.z * fwd.z), rl = sqrtf(right.x * right.x + right.z * right.z);
     if (up.y <= DRIVE_TILT || fl < 0.05f || rl < 0.05f) {
@@ -499,6 +518,25 @@ static void drive(Cpu *c, uint64_t actor) {
         seated = on;
         speed = dot(vel, fwd_h);
         rt_log("mastercycle: Link %s the bike", on ? "sits on" : "is off");
+    }
+    if (seated && player && pin_link) {
+        // Link's actor on the saddle, facing where the bike faces (yaw only: he leans in his poses); the distance
+        // he had moved from where he was put the frame before is logged now and then, to see that it holds
+        V3 at = add(add(pos, mul(up, SADDLE_UP)), mul(fwd, SADDLE_FWD));
+        static uint64_t pin_log;
+        if (now - pin_log > 2000000000ull) {
+            V3 was = load3(player + 0x2b4);
+            rt_log("mastercycle: Link %.2f m from the saddle before it is set", sqrtf(dot(sub(was, at), sub(was, at))));
+            pin_log = now;
+        }
+        float *lp = (float *)(uintptr_t)(player + 0x2b4), *lr = (float *)(uintptr_t)(player + 0x2c0);
+        if (mem_guest_readable(player + 0x2b4, 0x30)) {
+            lp[0] = at.x, lp[1] = at.y, lp[2] = at.z;
+            V3 x = v3(fwd_h.z, 0, -fwd_h.x);   // his left: up x forward
+            lr[0] = x.x, lr[1] = 0, lr[2] = fwd_h.x;
+            lr[3] = 0,   lr[4] = 1, lr[5] = 0;
+            lr[6] = x.z, lr[7] = 0, lr[8] = fwd_h.z;
+        }
     }
 
     uint64_t buttons = 0;
@@ -717,6 +755,8 @@ void mastercycle_attach(void) {
 #ifdef RT_INLINE_COUNT
         const char *v = cfg_get("TOTK_MASTER_CYCLE_SPEED");
         if (v && atof(v) >= 5 && atof(v) <= 60) drive_vmax = (float)atof(v);
+        const char *pin = cfg_get("TOTK_MASTER_CYCLE_PIN");
+        if (pin && !strcmp(pin, "0")) pin_link = 0;
         const char *d = cfg_get("TOTK_MASTER_CYCLE_DRIVE");
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
