@@ -284,7 +284,8 @@ static uint64_t u64_at(uint64_t a) { return *(volatile uint64_t *)(uintptr_t)a; 
 
 static uint64_t guest(const void *p) { return (uint64_t)(uintptr_t)p; }
 
-enum { BIKE_NONE, BIKE_PENDING, BIKE_LINKED };
+// WAIT: its warp plays and the bike is asked for when the first blue shows (APPEAR_LEAD_NS)
+enum { BIKE_NONE, BIKE_WAIT, BIKE_PENDING, BIKE_LINKED };
 static int bike_state;            // the main thread's (pick and frame step)
 static uint64_t pending_since;
 
@@ -350,8 +351,15 @@ static int fx_state;
 static uint64_t fx_since;
 static char fx_arrive[48] = "EftLoc_BotwWolfArrive", fx_leave[48] = "EftLoc_BotwWolfLeave";
 static float bike_at[3];   // where the bike was last seen (drive)
-#define APPEAR_SND_NS 1000000000ull   // the appear sound's wait for the warp's particles (bike made -> first blue)
+// The warp's particles first show about a second after their actor is made (measured on a clip: actor at 3.7 s,
+// first blue at 4.8 s). A summon therefore makes the warp first and asks for the bike APPEAR_LEAD_NS later, with the
+// sound, so the bike, the first blue and the sound come together. When the warp could not be shown ahead (it is
+// off, or another effect was on its way) the bike comes at once, then the warp, and the sound waits for its blue.
+#define APPEAR_LEAD_NS 1000000000ull
 static uint64_t appear_snd_at;        // when the appear sound is due, else 0
+static uint64_t wait_until, wait_n;   // BIKE_WAIT: when the bike is asked for; the summon's number
+static float wait_pos[3], wait_rot[9];
+static int warp_ahead;                // the bike being made had its warp shown ahead
 static void snd_shot(const char *name, float vol, float pitch);
 
 static uint64_t fx_actor(void) {
@@ -428,11 +436,43 @@ static void fx_step(Cpu *c) {
     }
 }
 
+// Asks the game for the bike at a place and facing (the request's result is taken in frame_step).
+static void bike_spawn(Cpu *c, const float pos[3], const float rot[9], uint64_t n) {
+    uint64_t slot = MOD_MAIN_BASE + SPAWN_INST, inst = mem_guest_readable(slot, 8) ? u64_at(slot) : 0;
+    if (!inst || (inst & 7) || !mem_guest_readable(inst, 0x100)) {
+        rt_log("mastercycle: summon refused, the actor creator at main+%#x is not set up (%#llx)", SPAWN_INST,
+               (unsigned long long)inst);
+        handle_reset();
+        return;
+    }
+    uint64_t sp0 = c->sp, frame = (sp0 - 0x200) & ~0xfull;
+    uint8_t *f = (uint8_t *)(uintptr_t)frame;
+    memset(f, 0, 0x100);
+    uint64_t result = frame + 0x50, params = frame + 0x60;
+    *(uint64_t *)(f + 0x08) = result;   // stack argument 1; argument 0 is the zero byte at +0, argument 2 is 0
+    handle_reset();
+    blk->holder[0] = guest(blk->name), blk->holder[1] = 0;
+    float *pf = (float *)(f + 0x60);
+    memcpy(pf, pos, 3 * sizeof *pf);
+    memcpy(pf + 3, rot, 9 * sizeof *pf);
+    pf[12] = pf[13] = pf[14] = 1.0f;
+    *(uint64_t *)(f + 0x60 + 0x40) = guest(blk->empty);
+    f[0x60 + 0x90] = 7;
+
+    c->sp = frame;
+    uint64_t r = rt_call(c, MOD_MAIN_BASE + SPAWN_FN, 8, inst, guest(blk->holder), params, guest(blk->handle),
+                         (uint64_t)1, (uint64_t)0, (uint64_t)0, (uint64_t)0);
+    c->sp = sp0;
+    if (r & 1) bike_state = BIKE_PENDING, pending_since = plat_now_ns();
+    rt_log("mastercycle: summon %llu: %s at %.1f %.1f %.1f, accepted %u, result %u", (unsigned long long)n, blk->name,
+           pos[0], pos[1], pos[2], (unsigned)(r & 0xff), *(uint32_t *)(f + 0x50));
+}
+
 static void host_pick(Cpu *c) {
     static uint64_t picks;
     if ((uint32_t)c->x[0] != BIKE_WEDGE) return;
     uint64_t n = ++picks;
-    if (bike_state == BIKE_PENDING) {
+    if (bike_state == BIKE_PENDING || bike_state == BIKE_WAIT) {
         rt_log("mastercycle: summon %llu refused, the bike is already on its way", (unsigned long long)n);
         return;
     }
@@ -443,19 +483,13 @@ static void host_pick(Cpu *c) {
         if (old) rt_call(c, MOD_MAIN_BASE + FN_ACTOR_RETIRE, 2, old, (uint64_t)0);
         rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);
         handle_reset();
-        if (old) fx_show(c, fx_leave, (const float *)(uintptr_t)(old + 0x2b4));
+        // (no leave effect here: one effect at a time, and it is the new bike's warp)
         rt_log("mastercycle: summon %llu: the bike out (%#llx) is sent away for a new one", (unsigned long long)n,
                (unsigned long long)old);
     }
     uint64_t player = player_actor();
     if (!player) {
         rt_log("mastercycle: summon refused, Link's actor not found");
-        return;
-    }
-    uint64_t slot = MOD_MAIN_BASE + SPAWN_INST, inst = mem_guest_readable(slot, 8) ? u64_at(slot) : 0;
-    if (!inst || (inst & 7) || !mem_guest_readable(inst, 0x100)) {
-        rt_log("mastercycle: summon refused, the actor creator at main+%#x is not set up (%#llx)", SPAWN_INST,
-               (unsigned long long)inst);
         return;
     }
     float pos[3], rot[9];
@@ -468,27 +502,16 @@ static void host_pick(Cpu *c) {
     }
     pos[0] += fx / len * SPAWN_AHEAD, pos[1] += SPAWN_UP, pos[2] += fz / len * SPAWN_AHEAD;
 
-    uint64_t sp0 = c->sp, frame = (sp0 - 0x200) & ~0xfull;
-    uint8_t *f = (uint8_t *)(uintptr_t)frame;
-    memset(f, 0, 0x100);
-    uint64_t result = frame + 0x50, params = frame + 0x60;
-    *(uint64_t *)(f + 0x08) = result;   // stack argument 1; argument 0 is the zero byte at +0, argument 2 is 0
-    handle_reset();
-    blk->holder[0] = guest(blk->name), blk->holder[1] = 0;
-    float *pf = (float *)(f + 0x60);
-    memcpy(pf, pos, sizeof pos);
-    memcpy(pf + 3, rot, sizeof rot);
-    pf[12] = pf[13] = pf[14] = 1.0f;
-    *(uint64_t *)(f + 0x60 + 0x40) = guest(blk->empty);
-    f[0x60 + 0x90] = 7;
-
-    c->sp = frame;
-    uint64_t r = rt_call(c, MOD_MAIN_BASE + SPAWN_FN, 8, inst, guest(blk->holder), params, guest(blk->handle),
-                         (uint64_t)1, (uint64_t)0, (uint64_t)0, (uint64_t)0);
-    c->sp = sp0;
-    if (r & 1) bike_state = BIKE_PENDING, pending_since = plat_now_ns();
-    rt_log("mastercycle: summon %llu: %s at %.1f %.1f %.1f, accepted %u, result %u", (unsigned long long)n, blk->name,
-           pos[0], pos[1], pos[2], (unsigned)(r & 0xff), *(uint32_t *)(f + 0x50));
+    warp_ahead = 0;
+    if (!strcmp(blk->name, "MasterCycleZero")) fx_show(c, fx_arrive, pos);
+    if (fx_state == FX_PENDING && !strcmp(blk->fx_name, fx_arrive)) {
+        memcpy(wait_pos, pos, sizeof wait_pos), memcpy(wait_rot, rot, sizeof wait_rot);
+        wait_n = n, wait_until = plat_now_ns() + APPEAR_LEAD_NS, bike_state = BIKE_WAIT, warp_ahead = 1;
+        rt_log("mastercycle: summon %llu: the warp first, the bike in %llu ms", (unsigned long long)n,
+               APPEAR_LEAD_NS / 1000000);
+        return;
+    }
+    bike_spawn(c, pos, rot, n);
 }
 
 #ifdef RT_INLINE_COUNT
@@ -1263,7 +1286,13 @@ static void frame_step(Cpu *c) {
         *c = saved;
         return;
     }
-    if (bike_state == BIKE_PENDING) {
+    if (bike_state == BIKE_WAIT) {
+        if (plat_now_ns() >= wait_until) {
+            bike_state = BIKE_NONE;
+            bike_spawn(c, wait_pos, wait_rot, wait_n);
+            if (bike_state == BIKE_PENDING) snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
+        }
+    } else if (bike_state == BIKE_PENDING) {
         if (rt_call(c, MOD_MAIN_BASE + FN_REQ_DONE, 1, guest(blk->handle)) & 1) {
             uint64_t took = rt_call(c, MOD_MAIN_BASE + FN_REQ_TAKE, 4, guest(blk->handle), guest(blk->handle) + 8,
                                     (uint64_t)1, (uint64_t)0) & 1;
@@ -1273,11 +1302,12 @@ static void frame_step(Cpu *c) {
             else {
                 bike_state = BIKE_LINKED;
                 uint64_t made = bike_actor();
-                if (made) fx_show(c, fx_arrive, (const float *)(uintptr_t)(made + 0x2b4));
-                // The warp's particles first show about a second after their actor is made (measured on a clip:
-                // actor at 3.7 s, first blue at 4.8 s), so the sound waits for them; with no effect it plays at once.
-                appear_snd_at = fx_state == FX_PENDING ? plat_now_ns() + APPEAR_SND_NS : 0;
-                if (!appear_snd_at) snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
+                if (!warp_ahead) {   // (see APPEAR_LEAD_NS)
+                    if (made) fx_show(c, fx_arrive, (const float *)(uintptr_t)(made + 0x2b4));
+                    appear_snd_at = fx_state == FX_PENDING ? plat_now_ns() + APPEAR_LEAD_NS : 0;
+                    if (!appear_snd_at) snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
+                }
+                warp_ahead = 0;
             }
         } else if (plat_now_ns() - pending_since > PENDING_NS) {
             rt_log("mastercycle: the summon did not finish in %llu s; given up", PENDING_NS / 1000000000ull);
