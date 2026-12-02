@@ -350,6 +350,9 @@ static int fx_state;
 static uint64_t fx_since;
 static char fx_arrive[48] = "EftLoc_BotwWolfArrive", fx_leave[48] = "EftLoc_BotwWolfLeave";
 static float bike_at[3];   // where the bike was last seen (drive)
+#define APPEAR_SND_NS 1000000000ull   // the appear sound's wait for the warp's particles (bike made -> first blue)
+static uint64_t appear_snd_at;        // when the appear sound is due, else 0
+static void snd_shot(const char *name, float vol, float pitch);
 
 static uint64_t fx_actor(void) {
     int32_t id = *(int32_t *)(blk->fx_handle + 0x18);
@@ -403,6 +406,7 @@ static void fx_show(Cpu *c, const char *name, const float at[3]) {
 
 // Once a frame: the effect's request is taken once it is done, and the actor is sent away when its time is up.
 static void fx_step(Cpu *c) {
+    if (appear_snd_at && plat_now_ns() >= appear_snd_at) appear_snd_at = 0, snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
     if (fx_state == FX_PENDING) {
         if (rt_call(c, MOD_MAIN_BASE + FN_REQ_DONE, 1, guest(blk->fx_handle)) & 1) {
             rt_call(c, MOD_MAIN_BASE + FN_REQ_TAKE, 4, guest(blk->fx_handle), guest(blk->fx_handle) + 8, (uint64_t)1,
@@ -1267,9 +1271,13 @@ static void frame_step(Cpu *c) {
             rt_log("mastercycle: the bike is out (taken %u, id %d)", (unsigned)took, id);
             if (id == -1) handle_reset();
             else {
-                bike_state = BIKE_LINKED, snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
+                bike_state = BIKE_LINKED;
                 uint64_t made = bike_actor();
                 if (made) fx_show(c, fx_arrive, (const float *)(uintptr_t)(made + 0x2b4));
+                // The warp's particles first show about a second after their actor is made (measured on a clip:
+                // actor at 3.7 s, first blue at 4.8 s), so the sound waits for them; with no effect it plays at once.
+                appear_snd_at = fx_state == FX_PENDING ? plat_now_ns() + APPEAR_SND_NS : 0;
+                if (!appear_snd_at) snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
             }
         } else if (plat_now_ns() - pending_since > PENDING_NS) {
             rt_log("mastercycle: the summon did not finish in %llu s; given up", PENDING_NS / 1000000000ull);
