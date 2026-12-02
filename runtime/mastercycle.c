@@ -231,7 +231,7 @@
                                     // (BotW ends it after ManualWheelieLastSec 2.5 and forbids the next for 1 s; the
                                     // player asked for no limit)
 #define WHEELIE_COOL_S 0.3f         // s between wheelies
-#define WHEELIE_MIN_V 3.0f          // m/s: going faster than this the stick back pulls a wheelie (with or without A)
+#define WHEELIE_MIN_V 3.0f          // m/s: going faster than this the stick back or the crouch button pulls a wheelie
 #define JUMP_UP       7.5f          // m/s straight up a jump gives...
 #define JUMP_HOLD_S   0.1f          // ...held for this long, so the ground contact of the first frames cannot eat it
 #define AIR_NOSE      0.14f         // rad: in the air its nose is held at least this far up (BotW's bike comes off a
@@ -244,10 +244,11 @@
 #define AIR_PITCH_FOLLOW 1.2f       // ...while its nose turns toward its path at up to this (rad/s)
 #define AIR_TURN      0.5f          // share of the steering it keeps in the air
 // The controls: the left stick forward is the gas (as far as it is pushed) and A full gas; the stick back or B brakes
-// and reverses; B with the stick sideways while going fast drifts; the stick back while going pulls a wheelie (stopped or slow it brakes and reverses); L jumps.
+// and reverses; B with the stick sideways while going fast drifts; the stick back while going pulls a wheelie (stopped or slow it brakes and reverses); L jumps. The crouch button (the left stick pressed) pulls a wheelie too.
 // ZL and ZR are left to the game (ZL is its lock-on, under which A talks to people).
 #define BUTTON_A      (1ull << 0)
 #define BUTTON_B      (1ull << 1)
+#define BUTTON_LS     (1ull << 4)   // the left stick pressed: the game's crouch
 #define BUTTON_L      (1ull << 6)
 
 // Instructions of the BotW Abilities build this code knows, at plugin offsets: the loads of the provider pointer
@@ -504,7 +505,7 @@ static void bb_float(Cpu *c, uint64_t as, int which, float v) {
 // not passed. The frame step goes on while a menu is open, so drive also stops at once while a screen holds the
 // focus box (menu_ui_focus: the pause menu, the map, the options), and gives the game its buttons back there.
 #define MASK_HOLD_NS   100000000ull
-#define NPAD_MASKED    ((1ull << 0) | (1ull << 1) | (1ull << 6) | (0xfull << 16))   // A, B, L, left stick directions
+#define NPAD_MASKED    ((1ull << 0) | (1ull << 1) | (1ull << 4) | (1ull << 6) | (0xfull << 16))   // A, B, the left stick's press, L, its directions
 #define NPAD_B         (1ull << 1)
 static volatile uint64_t mask_until;
 static volatile int let_b_through;   // set by drive while the bike stands still: B lets go of the seat (gets off)
@@ -741,6 +742,8 @@ static void drive(Cpu *c, uint64_t actor) {
         int gas = throttle > 0, a_held = (buttons & BUTTON_A) != 0;
         // the stick back brakes and reverses only below WHEELIE_MIN_V; going faster it pulls a wheelie and B is the brake
         int brake = (buttons & BUTTON_B) || (!a_held && stick_down > 0.5f && speed <= WHEELIE_MIN_V);
+        // the wheelie is asked for by the stick back or by the crouch button (the left stick pressed)
+        int pull = stick_down > 0.7f || (buttons & BUTTON_LS), keep = stick_down > 0.4f || (buttons & BUTTON_LS);
         float actual = dot(vel, fwd_h);
         // held back for a while (a wall, a rock): the asked speed falls to the real one, so it does not shove on.
         // Short losses (a slope's first metres, snow, a bump) leave it alone.
@@ -779,11 +782,11 @@ static void drive(Cpu *c, uint64_t actor) {
         // wheelie (BotW: the stick down while going): starts with the bike within BOTW_WHEELIE_RANGE of level, lasts
         // while the stick is held back (B ends it), then none for WHEELIE_COOL_S
         float pitch_deg = asinf(fmaxf(-1.0f, fminf(1.0f, fwd.y))) * 57.29578f;
-        if (!wheelie && stick_down > 0.7f && !(buttons & BUTTON_B) && speed > WHEELIE_MIN_V && grounded && wheelie_cool <= 0 &&
+        if (!wheelie && pull && !(buttons & BUTTON_B) && speed > WHEELIE_MIN_V && grounded && wheelie_cool <= 0 &&
             fabsf(pitch_deg) < BOTW_WHEELIE_RANGE) {
             wheelie = 1, wheelie_pitch = pitch_deg;
             rt_log("mastercycle: wheelie at %.1f m/s", speed);
-        } else if (wheelie && (stick_down < 0.4f || (buttons & BUTTON_B))) {
+        } else if (wheelie && (!keep || (buttons & BUTTON_B))) {
             wheelie = 0, wheelie_cool = WHEELIE_COOL_S;
         }
         // jump (BotW: L) from the ground, BOTW_JUMP_INTERVAL apart
