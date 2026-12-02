@@ -171,7 +171,9 @@
 #define DRIVE_TURN    2.2f
 #define DRIVE_LEAN    0.35f
 #define DRIVE_ROLL_K  10.0f
-#define DRIVE_ROLL_MAX 4.0f         // rad/s: the most the uprighting turns it
+#define DRIVE_ROLL_MAX 4.0f         // rad/s: the most the uprighting turns it...
+#define DRIVE_ROLL_HARD 12.0f       // ...ridden and more than DRIVE_ROLL_FAR off the lean it should have, this much
+#define DRIVE_ROLL_FAR 0.25f        // (sine of the angle: about 15 degrees)
 #define DRIVE_PITCH_MAX 3.0f        // rad/s: pitch spin kept below this (nose up, and either way with nobody on it)
 // Ridden on the ground its pitch is held to its path, as BotW's bike rides over rocks and bumps on its suspension
 // instead of pivoting over its front wheel (TotK's wheels are rigid):
@@ -179,7 +181,9 @@
 #define GROUND_PITCH_KEEP 0.5f      // ...this share of the bounded spin is kept, the rest comes from the pull below
 #define GROUND_PATH_S 0.15f         // s: the path's pitch (that of its velocity) is smoothed over this
 #define GROUND_PITCH_K 4.0f         // 1/s: its nose is pulled toward the path's pitch...
-#define GROUND_PITCH_FOLLOW 1.5f    // ...at up to this (rad/s)
+#define GROUND_PITCH_FOLLOW 1.5f    // ...at up to this (rad/s) nose down...
+#define GROUND_NOSE_UP 8.0f         // ...and this nose up, at GROUND_NOSE_UP_K: the foot of a hill or a mound taken at
+#define GROUND_NOSE_UP_K 12.0f      // speed turns its path up within a tenth of a second, and a nose that lags digs in
 #define GROUND_NOSE_LOW 0.35f       // rad: nose this far below its path, it is lifted at GROUND_PITCH_FOLLOW at least
 #define STEP_BLOCK    0.5f          // moving below this share of an asked speed above STEP_MIN_V...
 #define STEP_MIN_V    5.0f
@@ -613,7 +617,15 @@ static void drive(Cpu *c, uint64_t actor) {
         // other command while he sits (a hit) is ridden through for RIDE_GRACE_NS.
         static uint64_t ride_seen;
         const char *cmd = as_command(player_as(player));
-        if (on && (!strncmp(cmd, "Vehicle", 7) || !strncmp(cmd, "Ride", 4))) ride_seen = now;
+        int riding_cmd = !strncmp(cmd, "Vehicle", 7) || !strncmp(cmd, "Ride", 4);
+        static int was_riding_cmd;
+        if (seated && was_riding_cmd && !riding_cmd)
+            rt_log("mastercycle: the game took Link off the seat (his command %s; up %.2f, nose %.2f, spin %.1f rad/s: "
+                   "about right %.1f up %.1f forward %.1f; moving %.1f m/s, climbing %.1f m/s)", cmd, up.y, fwd.y,
+                   sqrtf(dot(ang, ang)), dot(ang, right), dot(ang, up), dot(ang, fwd),
+                   sqrtf(vel.x * vel.x + vel.z * vel.z), vel.y);
+        was_riding_cmd = riding_cmd;
+        if (on && riding_cmd) ride_seen = now;
         if (!pin_link && (!ride_seen || now - ride_seen > RIDE_GRACE_NS)) {
             static uint64_t told;
             if (on && now - told > 2000000000ull)
@@ -796,7 +808,9 @@ static void drive(Cpu *c, uint64_t actor) {
     V3 err = cross(up, want_up);
     V3 w = ang;
     w.y = seated ? yaw : w.y * DRIVE_YAW_DAMP;
-    float rk = fmaxf(-DRIVE_ROLL_MAX, fminf(DRIVE_ROLL_MAX, dot(err, fwd) * DRIVE_ROLL_K));
+    float roll_err = dot(err, fwd);
+    float roll_max = seated && fabsf(roll_err) > DRIVE_ROLL_FAR ? DRIVE_ROLL_HARD : DRIVE_ROLL_MAX;
+    float rk = fmaxf(-roll_max, fminf(roll_max, roll_err * DRIVE_ROLL_K));
     w = add(w, mul(fwd, rk - dot(w, fwd)));
     float pr = dot(w, right);
     if (wheelie) {
@@ -826,6 +840,8 @@ static void drive(Cpu *c, uint64_t actor) {
         float want = fmaxf(-GROUND_NOSE_DOWN, fminf(DRIVE_PITCH_MAX, pr)) * GROUND_PITCH_KEEP +
                      follow * (1.0f - GROUND_PITCH_KEEP);
         if (now < path_s - GROUND_NOSE_LOW) want = fmaxf(want, GROUND_PITCH_FOLLOW);
+        // its path already climbs (this frame's, not the smoothed one) and its nose lags: turned up fast
+        if (path > now) want = fmaxf(want, fminf(GROUND_NOSE_UP, (path - now) * GROUND_NOSE_UP_K));
         w = add(w, mul(right, want - pr));
     } else {
         w = add(w, mul(right, fmaxf(-DRIVE_PITCH_MAX, fminf(DRIVE_PITCH_MAX, pr)) - pr));
