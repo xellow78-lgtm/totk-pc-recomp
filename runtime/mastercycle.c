@@ -93,8 +93,12 @@
 // spends none).
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_init.h>
 
 #include "cfg.h"
 #include "host.h"
@@ -456,6 +460,213 @@ static void battery_use(Cpu *c, uint64_t comp) {
     rt_call(c, MOD_MAIN_BASE + FN_ENERGY_USE, 1, comp);
 }
 
+
+// ---- The bike's sounds. BotW's Master Cycle sounds as the Master Cycle Zero mod ships them for TotK have no entry in
+// the game's sound link tables on 1.4.3 (the mod's own plugin played them, on 1.2.1 only), so the port plays them
+// itself: mastercycle-sounds.bin next to totk.exe holds them decoded (16-bit mono; a private file made from the mod's
+// archive, header below), and a second SDL audio stream on the default playback device mixes them beside the game's
+// own output. Three engine loops are crossfaded by what the bike does (idling standing still, the engine under
+// gas with its pitch rising with speed, the off-throttle loop while it rolls without gas), two more loops are the
+// drift's slide and the brake, and the rest are one-shots at the moments BotW plays them (engine start getting on,
+// the jump, the landing, the wheelie, throttle on and off with now and then a backfire, the empty battery, a crash,
+// appearing and disappearing). The mixer runs in SDL's audio callback; the frame step sets the voices' targets under
+// the stream's lock. With no frame step for SND_STALE_NS (the game paused or hung) or a menu open, it fades to
+// silence. TOTK_MASTER_CYCLE_VOLUME=<percent> (0 to 300, default 100; 0: no sounds).
+#define SND_FILE      "mastercycle-sounds.bin"
+#define SND_RATE      48000
+#define SND_GAIN      3.0f          // the sounds peak near 5000 of 32768: the game's own volume tables made up the rest
+#define SND_STALE_NS  300000000ull
+#define SND_MAX       32
+typedef struct { char name[40]; uint32_t rate, n; int32_t loop_start, loop_end; uint32_t offset, zero; } SndEntry;
+typedef struct { const SndEntry *e; const int16_t *pcm; } Snd;
+enum { V_IDLE, V_RUN, V_COAST, V_DRIFT, V_BRAKE, V_SHOT, V_COUNT = 14 };
+typedef struct { const Snd *s; double pos; float vol, vol_to, pitch, pitch_to; int loop; uint64_t born; } Voice;
+static Snd snd[SND_MAX];
+static int snd_n, snd_state;   // state: 0 not tried, 1 ready, -1 unavailable
+static Voice voice[V_COUNT];
+static SDL_AudioStream *snd_stream;
+static float snd_master, snd_master_to, snd_volume = 1.0f;
+static volatile uint64_t snd_seen_ns;
+
+static void SDLCALL snd_fill(void *ud, SDL_AudioStream *st, int additional, int total) {
+    (void)ud, (void)total;
+    static float mix[1024];
+    static int16_t out[1024];
+    if (plat_now_ns() - snd_seen_ns > SND_STALE_NS) snd_master_to = 0;
+    for (int frames = additional / 2; frames > 0;) {
+        int n = frames < 1024 ? frames : 1024;
+        memset(mix, 0, sizeof(float) * (size_t)n);
+        for (int k = 0; k < V_COUNT; k++) {
+            Voice *v = &voice[k];
+            if (!v->s) continue;
+            const SndEntry *e = v->s->e;
+            const int16_t *pcm = v->s->pcm;
+            int looped = v->loop && e->loop_end > e->loop_start;
+            double end = looped ? e->loop_end : e->n, back = looped ? e->loop_end - e->loop_start : 0;
+            double step = (double)e->rate / SND_RATE;
+            for (int i = 0; i < n; i++) {
+                v->vol += (v->vol_to - v->vol) * 0.002f;       // about 10 ms
+                v->pitch += (v->pitch_to - v->pitch) * 0.0005f; // about 40 ms
+                if (v->pos >= end) {
+                    if (!looped) { v->s = NULL; break; }
+                    v->pos -= back;
+                }
+                uint32_t at = (uint32_t)v->pos, next = at + 1;
+                if (next >= (uint32_t)end) next = looped ? (uint32_t)e->loop_start : at;
+                float f = (float)(v->pos - at);
+                mix[i] += ((float)pcm[at] + ((float)pcm[next] - (float)pcm[at]) * f) * v->vol;
+                v->pos += step * v->pitch;
+            }
+            if (v->s && !v->loop && v->vol_to == 0 && v->vol < 0.001f) v->s = NULL;
+        }
+        for (int i = 0; i < n; i++) {
+            snd_master += (snd_master_to - snd_master) * 0.0005f;
+            float x = mix[i] * snd_master * snd_volume * (SND_GAIN / 32768.0f);
+            x = x > 1 ? 1 : x < -1 ? -1 : x * (1.5f - 0.5f * x * x);   // a soft knee instead of a hard clip
+            out[i] = (int16_t)(x * 32767.0f);
+        }
+        SDL_PutAudioStreamData(st, out, n * 2);
+        frames -= n;
+    }
+}
+
+static int snd_ready(void) {
+    if (snd_state) return snd_state > 0;
+    snd_state = -1;
+    const char *vol = cfg_get("TOTK_MASTER_CYCLE_VOLUME");
+    if (vol && atof(vol) >= 0 && atof(vol) <= 300) snd_volume = (float)atof(vol) / 100.0f;
+    if (snd_volume <= 0) return rt_log("mastercycle: sounds off (TOTK_MASTER_CYCLE_VOLUME=0)"), 0;
+    char path[1024];
+    if (!plat_exe_path(path, sizeof path - sizeof SND_FILE)) return 0;
+    char *slash = strrchr(path, '\\'), *fwd = strrchr(path, '/');
+    if (fwd > slash) slash = fwd;
+    if (!slash) return 0;
+    strcpy(slash + 1, SND_FILE);
+    FILE *f = fopen(path, "rb");
+    if (!f) return rt_log("mastercycle: no %s next to the game: the bike is silent", SND_FILE), 0;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *d = size > 12 && size < (64 << 20) ? malloc((size_t)size) : NULL;
+    if (!d || fread(d, 1, (size_t)size, f) != (size_t)size) return fclose(f), rt_log("mastercycle: %s unreadable", SND_FILE), 0;
+    fclose(f);
+    uint32_t ver, count;
+    memcpy(&ver, d + 4, 4), memcpy(&count, d + 8, 4);
+    if (memcmp(d, "MCZS", 4) || ver != 1 || count > SND_MAX || 12 + (uint64_t)count * sizeof(SndEntry) > (uint64_t)size)
+        return rt_log("mastercycle: %s is not a sound file of this build", SND_FILE), 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const SndEntry *e = (const SndEntry *)(d + 12 + i * sizeof(SndEntry));
+        if (e->name[39] || !e->rate || e->n < 2 || (uint64_t)e->offset + (uint64_t)e->n * 2 > (uint64_t)size ||
+            e->loop_end > (int32_t)e->n || e->loop_start >= (int32_t)e->n)
+            return rt_log("mastercycle: %s: sound %u is damaged", SND_FILE, i), 0;
+        snd[snd_n].e = e, snd[snd_n].pcm = (const int16_t *)(d + e->offset), snd_n++;
+    }
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return rt_log("mastercycle: no audio: %s", SDL_GetError()), 0;
+    SDL_AudioSpec spec = {SDL_AUDIO_S16, 1, SND_RATE};
+    snd_seen_ns = plat_now_ns();
+    snd_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, snd_fill, NULL);
+    if (!snd_stream) return rt_log("mastercycle: no audio stream: %s", SDL_GetError()), 0;
+    SDL_ResumeAudioStreamDevice(snd_stream);
+    rt_log("mastercycle: %d sounds from %s, volume %.0f%%", snd_n, SND_FILE, snd_volume * 100.0f);
+    return snd_state = 1;
+}
+
+static const Snd *snd_find(const char *name) {
+    for (int i = 0; i < snd_n; i++)
+        if (!strcmp(snd[i].e->name, name)) return &snd[i];
+    return NULL;
+}
+
+// A one-shot, on a free voice or over the oldest one.
+static void snd_shot(const char *name, float vol, float pitch) {
+    if (!snd_ready()) return;
+    const Snd *s = snd_find(name);
+    if (!s) return;
+    SDL_LockAudioStream(snd_stream);
+    Voice *v = &voice[V_SHOT];
+    for (int k = V_SHOT; k < V_COUNT; k++) {
+        if (!voice[k].s) { v = &voice[k]; break; }
+        if (voice[k].born < v->born) v = &voice[k];
+    }
+    *v = (Voice){s, 0, vol, vol, pitch, pitch, 0, plat_now_ns()};
+    snd_master_to = 1, snd_seen_ns = plat_now_ns();
+    SDL_UnlockAudioStream(snd_stream);
+}
+
+// A loop voice's targets; it starts from its loop's beginning when it was silent.
+static void snd_loop(int k, const char *name, float vol, float pitch) {
+    Voice *v = &voice[k];
+    if (!v->s) {
+        if (vol <= 0) return;
+        const Snd *s = snd_find(name);
+        if (!s) return;
+        *v = (Voice){s, 0, 0, vol, pitch, pitch, 1, 0};
+    }
+    v->vol_to = vol, v->pitch_to = pitch;
+    if (vol <= 0 && v->vol < 0.001f) v->s = NULL;
+}
+
+static float snd_rand(void) {
+    static uint32_t x = 0x2545f491u;
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    return (float)(x >> 8) / 16777216.0f;
+}
+
+// Once a frame while the bike exists: what it does becomes what is heard. v is its speed along its nose (m/s), vy its
+// vertical speed. heard 0: a menu is open or nobody should hear it; the loops fade.
+static void snd_ride(int heard, int seated, float v, float vmax, int gas, int brake, int drifting, int wheelie,
+                     int airborne, float vy, int empty, int jumped) {
+    static int was_seated, was_gas, was_wheelie, was_air, was_empty;
+    static float air_s, prev_v, fall_vy;
+    static uint64_t crash_ns;
+    if (!snd_ready()) return;
+    uint64_t now = plat_now_ns();
+    float a = fabsf(v), share = fminf(1.0f, a / fmaxf(vmax, 1.0f)), moving = fminf(1.0f, a / 4.0f);
+    if (heard && seated) {
+        if (!was_seated) snd_shot("Motorcycle_EngineStart", 1.0f, 1.0f);
+        if (gas && !was_gas) snd_shot("MotorcycleSlottleOn", 0.8f, 1.0f);
+        if (!gas && was_gas && a > 12.0f) {
+            snd_shot("Motorcycle_ThrottleOff", 0.8f, 1.0f);
+            float r = snd_rand();
+            if (r < 0.5f)
+                snd_shot(share > 0.8f ? "Motorcycle_AfterFireHigh00" : share > 0.6f ? "Motorcycle_AfterFireMid00"
+                                                                                    : "Motorcycle_AfterFireLow02", 1.0f, 1.0f);
+        }
+        if (wheelie && !was_wheelie)
+            snd_shot("Motorcycle_WheelieStartEngine", 1.0f, 1.0f), snd_shot("Motorcycle_WheelieStartWind", 1.0f, 1.0f);
+        if (empty && !was_empty) snd_shot("MotorcycleNoGas", 1.0f, 1.0f);
+        // the jump; coming back to the ground after a while in the air: the landing
+        if (jumped) {
+            static const char *const jump[] = {"Motorcycle_EngineJump00", "Motorcycle_EngineJump01", "Motorcycle_EngineJump02"};
+            snd_shot(jump[(int)(snd_rand() * 3) % 3], 1.0f, 1.0f);
+        }
+        if (airborne) air_s += 1.0f / 60, fall_vy = fminf(fall_vy, vy);
+        if (!airborne && was_air) {
+            if (air_s > 0.25f) {
+                static const char *const land[] = {"Motorcycle_WheelLandFall00", "Motorcycle_WheelLandFall01", "Motorcycle_WheelLandFall02"};
+                snd_shot(land[(int)(snd_rand() * 3) % 3], 1.0f, 1.0f);
+                if (fall_vy < -10.0f) snd_shot("Motorcycle_BodyLand00", fminf(1.0f, -fall_vy / 20.0f), 1.0f);
+            }
+            air_s = 0, fall_vy = 0;
+        }
+        // losing most of a good speed within a frame: it hit something
+        if (prev_v > 10.0f && a < prev_v - 8.0f && now - crash_ns > 1000000000ull)
+            snd_shot("Motorcycle_HitCrash", 1.0f, 1.0f), crash_ns = now;
+    }
+    SDL_LockAudioStream(snd_stream);
+    int on = heard && seated;
+    // the engine: idling at a standstill, under gas above it (pitch 0.75 to 1.5 with the speed), else the off-throttle loop
+    snd_loop(V_IDLE, "MotorcycleEngineIdling", on ? (1.0f - moving) * 0.9f : 0, 1.0f);
+    snd_loop(V_RUN, "MotorcycleEngine", on && gas && !empty ? fmaxf(moving, 0.35f) : 0, 0.75f + 0.75f * share);
+    snd_loop(V_COAST, "MotorcycleEngineOffThrottle", on && !(gas && !empty) ? moving * 0.9f : 0, 0.75f + 0.6f * share);
+    snd_loop(V_DRIFT, "Motorcycle_SlipOffroad", on && drifting && !airborne ? 1.0f : 0, 0.9f + 0.3f * share);
+    snd_loop(V_BRAKE, "Motorcycle_WheelFrictionCmnBrake", on && brake && !drifting && !airborne && a > 3.0f ? moving * 0.6f : 0, 1.0f);
+    snd_master_to = heard ? 1.0f : 0;
+    snd_seen_ns = now;
+    SDL_UnlockAudioStream(snd_stream);
+    was_seated = heard && seated, was_gas = gas, was_wheelie = wheelie, was_air = airborne, was_empty = empty, prev_v = a;
+}
+
 static void set_vec(Cpu *c, uint64_t fn, uint64_t body, int slot, V3 v) {
     float *p = blk->vec[slot];
     p[0] = v.x, p[1] = v.y, p[2] = v.z, p[3] = 0;
@@ -597,8 +808,11 @@ static void drive(Cpu *c, uint64_t actor) {
     if (dt > 1.0f / 15) dt = 1.0f / 15;
     char screen[48];
     uint64_t node = 0;
+    static int s_gas, s_brake, s_empty;   // this frame's gas, brake and empty battery, for the sounds
+    int s_jump = 0;
     if (menu_ui_focus(screen, sizeof screen, &node)) {   // a menu is open: the world stands still, the pad is its
         mask_until = 0;
+        snd_ride(0, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
         return;
     }
     uint64_t body = main_body(actor);
@@ -665,6 +879,7 @@ static void drive(Cpu *c, uint64_t actor) {
                                up.y, fwd.y, sqrtf(dot(ang, ang)));
         tipped(c, body, up, vel, ang, dt);
         if (player) ride_pose(c, player, 0, 0, 0, 0);
+        snd_ride(1, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
         return;
     }
     righting = 0, settled = 0;
@@ -726,7 +941,7 @@ static void drive(Cpu *c, uint64_t actor) {
     if (wheelie_cool > 0) wheelie_cool -= dt;
     if (jump_cool > 0) jump_cool -= dt;
     jump_t += dt;
-    if (!seated) drifting = 0, wheelie = 0;
+    if (!seated) drifting = 0, wheelie = 0, s_gas = 0, s_brake = 0, s_empty = 0;
     if (seated) {
         input_poll(&buttons, &lx, &ly, &rx, &ry);
         float stick_up = ly / 32767.0f, stick_down = -stick_up;
@@ -745,6 +960,7 @@ static void drive(Cpu *c, uint64_t actor) {
         // the wheelie is asked for by the stick back or by the crouch button (the left stick pressed)
         int pull = stick_down > 0.7f || (buttons & BUTTON_LS), keep = stick_down > 0.4f || (buttons & BUTTON_LS);
         float actual = dot(vel, fwd_h);
+        s_gas = gas, s_brake = brake, s_empty = empty;
         // held back for a while (a wall, a rock): the asked speed falls to the real one, so it does not shove on.
         // Short losses (a slope's first metres, snow, a bump) leave it alone.
         if (!airborne && fabsf(speed) > 2.0f && fabsf(actual) < fabsf(speed) * DRIVE_STALL) stall += dt;
@@ -791,7 +1007,7 @@ static void drive(Cpu *c, uint64_t actor) {
         }
         // jump (BotW: L) from the ground, BOTW_JUMP_INTERVAL apart
         if ((buttons & BUTTON_L) && !(prev_buttons & BUTTON_L) && grounded && jump_cool <= 0) {
-            jump_cool = BOTW_JUMP_INTERVAL, jump_t = 0;
+            jump_cool = BOTW_JUMP_INTERVAL, jump_t = 0, s_jump = 1;
             rt_log("mastercycle: jump at %.1f m/s", speed);
         }
         // The climb the game's physics gave it is kept up to the cap; on a slope the cap is the rise the bike's pitch
@@ -888,6 +1104,7 @@ static void drive(Cpu *c, uint64_t actor) {
     int trick = airborne ? 4 : wheelie ? 1 : drifting ? (steer < 0 ? 2 : 3) : 0;
     (void)near;
     if (player) ride_pose(c, player, seated, seated, dot(vel, fwd_h), trick);
+    snd_ride(1, seated, dot(vel, fwd_h), drive_vmax, s_gas, s_brake, drifting, wheelie, airborne, vel.y, s_empty, s_jump);
     // standing still, B goes to the game, which lets Link off the steering-stick seat as on any Zonai vehicle;
     // while it moves B is the brake and drift
     let_b_through = fabsf(dot(vel, fwd_h)) < 1.0f && fabsf(speed) < 1.0f;
@@ -911,7 +1128,7 @@ static void frame_step(Cpu *c) {
             int32_t id = *(int32_t *)(blk->handle + 0x18);
             rt_log("mastercycle: the bike is out (taken %u, id %d)", (unsigned)took, id);
             if (id == -1) handle_reset();
-            else bike_state = BIKE_LINKED;
+            else bike_state = BIKE_LINKED, snd_shot("Motorcycle_Appear", 1.0f, 1.0f);
         } else if (plat_now_ns() - pending_since > PENDING_NS) {
             rt_log("mastercycle: the summon did not finish in %llu s; given up", PENDING_NS / 1000000000ull);
             handle_reset();
@@ -920,6 +1137,8 @@ static void frame_step(Cpu *c) {
         uint64_t actor = bike_actor();
         if (!actor) {
             rt_log("mastercycle: the bike is gone");
+            snd_ride(0, 0, 0, drive_vmax, 0, 0, 0, 0, 0, 0, 0, 0);
+            snd_shot("Motorcycle_Disappear", 1.0f, 1.0f);
             uint64_t player = player_actor();
             if (player) ride_pose(c, player, 0, 0, 0, 0);
             rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(blk->handle) + 8);   // as the plugin's Wolf Link, +0x69234
