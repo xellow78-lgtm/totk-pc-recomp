@@ -984,6 +984,53 @@ static int can_mount(const char *cmd) {
         if (!strncmp(cmd, no[i], strlen(no[i]))) return 0;
     return 1;
 }
+// ---- what the ground is made of (a survey, not used for the effects yet)
+// The game's reaction-field code asks its physics for the ground under a body and writes the hit's material to the
+// effect property "material" in four places (1.4.3: main+0x1b8fd30 and +0x1b908ec with the material in w9,
+// +0x1b92f04 and +0x1b9312c with it in w24). With inline points there (patches-v143.txt), every material written is
+// counted, and once a second while the bike moves the counts are logged, to learn which numbers stand for which
+// ground and whether the bike's own queries can be told from the others'. Without the inline points nothing is
+// counted and nothing else changes.
+#define GROUND_Q1 0x1b8fd30
+#define GROUND_Q2 0x1b908ec
+#define GROUND_Q3 0x1b92f04
+#define GROUND_Q4 0x1b9312c
+static volatile uint32_t ground_hist[4][65];   // per place: materials 0..63, then everything above
+static volatile uint32_t ground_big[4];        // the last value above 63 seen at a place
+static int ground_hooks;
+static void ground_count(int site, uint64_t v) {
+    uint32_t m = (uint32_t)v;
+    if (m > 63) ground_big[site] = m, m = 64;
+    ground_hist[site][m]++;
+}
+static void ground_q1(Cpu *c) { ground_count(0, c->x[9]); }
+static void ground_q2(Cpu *c) { ground_count(1, c->x[9]); }
+static void ground_q3(Cpu *c) { ground_count(2, c->x[24]); }
+static void ground_q4(Cpu *c) { ground_count(3, c->x[24]); }
+
+// Once a frame from drive while the bike moves: at most once a second, one line with what was counted since.
+static void ground_log(V3 pos, float speed) {
+    static uint64_t last;
+    uint64_t now = plat_now_ns();
+    if (!ground_hooks || now - last < 1000000000ull) return;
+    last = now;
+    char line[420] = "";
+    for (int s = 0; s < 4; s++) {
+        size_t l = strlen(line);
+        snprintf(line + l, sizeof line - l, " q%d:", s + 1);
+        for (int m = 0; m < 65; m++) {
+            uint32_t n = ground_hist[s][m];
+            ground_hist[s][m] = 0;
+            l = strlen(line);
+            if (!n || l + 24 > sizeof line) continue;
+            if (m < 64) snprintf(line + l, sizeof line - l, " %d x%u", m, n);
+            else snprintf(line + l, sizeof line - l, " %#x x%u", ground_big[s], n);
+        }
+    }
+    rt_log("mastercycle: ground materials written in the last second (bike at %.0f %.0f %.0f, %.1f m/s):%s", pos.x,
+           pos.y, pos.z, speed, line);
+}
+
 // ---- wheel effects
 // The bike's ground effects are small effect locator actors of this mod (made as the warp's actors are), each
 // playing one particle set:
@@ -1503,6 +1550,7 @@ static void drive(Cpu *c, uint64_t actor) {
     if (player) ride_pose(c, player, seated, seated, dot(vel, fwd_h), trick);
     bike_pose(c, actor, dot(vel, fwd_h), seated ? steer : 0);
     snd_ride(1, seated, dot(vel, fwd_h), drive_vmax, s_gas, s_brake, drifting, wheelie, airborne, vel.y, s_empty, s_jump);
+    if (fabsf(dot(vel, fwd_h)) > 2.0f) ground_log(pos, fabsf(dot(vel, fwd_h)));
     if (dust_on) {
         static int was_airborne;
         V3 wheel = sub(pos, mul(fwd_h, DUST_BACK));
@@ -1675,6 +1723,9 @@ void mastercycle_attach(void) {
         if (d && !strcmp(d, "0")) rt_log("mastercycle: riding off (TOTK_MASTER_CYCLE_DRIVE=0)");
         else if (!rt_inline_host(FRAME_STEP, frame_step))
             rt_log("mastercycle: this build has no inline point at main+%#x (patches-v143.txt); no riding", FRAME_STEP);
+        ground_hooks = rt_inline_host(GROUND_Q1, ground_q1) + rt_inline_host(GROUND_Q2, ground_q2) +
+                       rt_inline_host(GROUND_Q3, ground_q3) + rt_inline_host(GROUND_Q4, ground_q4);
+        rt_log("mastercycle: ground survey: %d of 4 inline points in this build", ground_hooks);
         const char *wt = cfg_get("TOTK_MASTER_CYCLE_WARP_LINK");
         link_warp = !(wt && *wt == '0');
         const char *du = cfg_get("TOTK_MASTER_CYCLE_DUST");
