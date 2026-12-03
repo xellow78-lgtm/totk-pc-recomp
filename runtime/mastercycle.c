@@ -1112,10 +1112,62 @@ static void trail_drop(void) {
     trail_slot = -1, trail_kind = 0;
 }
 
+// Every place that holds the trail actor's position. Writing the actor's own position (+0x2b4) did not carry its
+// effect along (seen in play: one particle where each actor was made, none after), so the effect reads the place
+// from somewhere else: a copy in the actor or in an object the actor points at, as three floats in a row or as
+// the last column of a 3x4 matrix. trail_find lists every such copy of the position the actor was made at, and
+// trail_step writes the wheel's place to each. A copy is only overwritten while it still holds the made-at
+// position or what was written last, so memory that came to hold something else is left alone.
+#define TRAIL_SPOTS 24
+static struct { uint64_t addr; int stride; } trail_spot[TRAIL_SPOTS];   // stride in floats between x, y and z
+static int trail_spots;
+static float trail_home[3], trail_wrote[3];
+static uint64_t trail_for;   // the actor the spots belong to
+
+static int near3(const volatile float *f, int stride, const float v[3]) {
+    return fabsf(f[0] - v[0]) < 2e-3f && fabsf(f[stride] - v[1]) < 2e-3f && fabsf(f[2 * stride] - v[2]) < 2e-3f;
+}
+
+static void trail_scan(uint64_t base, uint64_t len, char *where, size_t wn, const char *tag, uint64_t tagoff) {
+    if (!mem_guest_readable(base, len)) return;
+    for (uint64_t o = 0; o + 36 <= len; o += 4) {
+        const volatile float *f = (const volatile float *)(uintptr_t)(base + o);
+        for (int stride = 1; stride <= 4; stride += 3) {
+            if (!near3(f, stride, trail_home) || trail_spots == TRAIL_SPOTS) continue;
+            int dup = 0;
+            for (int k = 0; k < trail_spots; k++) dup |= trail_spot[k].addr == base + o && trail_spot[k].stride == stride;
+            if (dup) continue;
+            trail_spot[trail_spots].addr = base + o, trail_spot[trail_spots++].stride = stride;
+            size_t l = strlen(where);
+            if (l + 40 < wn)
+                snprintf(where + l, wn - l, " %s%#llx+%#llx%s", tag, (unsigned long long)tagoff, (unsigned long long)o,
+                         stride == 4 ? "m" : "");
+        }
+    }
+}
+
+static void trail_find(uint64_t actor) {
+    char where[600] = "";
+    trail_spots = 0, trail_for = actor;
+    memcpy(trail_home, (const void *)(uintptr_t)(actor + 0x2b4), sizeof trail_home);
+    memcpy(trail_wrote, trail_home, sizeof trail_wrote);
+    trail_scan(actor, 0x800, where, sizeof where, "a", 0);
+    if (mem_guest_readable(actor, 0x800))
+        for (uint64_t o = 0; o < 0x800; o += 8) {
+            uint64_t ptr = u64_at(actor + o);
+            if (!ptr || (ptr & 7) || (ptr >= actor && ptr < actor + 0x800)) continue;
+            trail_scan(ptr, 0x400, where, sizeof where, "p", o);
+        }
+    static int logged;
+    if (logged < 3)
+        logged++, rt_log("mastercycle: the trail actor's position is kept in %d places:%s (a: in the actor; p: in the "
+                         "object its pointer at that offset names; m: a matrix column)", trail_spots, where);
+}
+
 // Once a frame from drive: kind names the trail's actor for the ground the bike is on (null: none, it is in the
 // air), at is the rear wheel's place on the ground and rot the bike's rotation.
 static void trail_step(Cpu *c, const char *kind, V3 at, const float *rot) {
-    static int logged, moved_logged;
+    static int logged, frames, kept_logged;
     if (trail_slot >= 0 && dust_host[trail_slot].state == FX_NONE) trail_slot = -1, trail_kind = 0;   // not made
     if (trail_slot >= 0 && (!kind || strcmp(kind, trail_kind))) trail_drop();
     if (!kind || !finite3(at)) return;
@@ -1126,17 +1178,29 @@ static void trail_step(Cpu *c, const char *kind, V3 at, const float *rot) {
         tried = now;
         trail_slot = dust_spawn(c, kind, at, rot, 0);
         trail_kind = trail_slot >= 0 ? kind : 0;
+        trail_for = 0;
         if (logged < 4) logged++, rt_log("mastercycle: trail %s, slot %d", kind, trail_slot);
         return;
     }
     uint64_t actor = dust_host[trail_slot].state == FX_OUT ? dust_actor(trail_slot) : 0;
     if (!actor || !mem_guest_readable(actor + 0x2b4, 0x30)) return;
-    float *p = (float *)(uintptr_t)(actor + 0x2b4);
-    if (!moved_logged)
-        moved_logged = 1, rt_log("mastercycle: the trail's actor is moved: it was at %.2f %.2f %.2f, the wheel is at "
-                                 "%.2f %.2f %.2f", p[0], p[1], p[2], at.x, at.y, at.z);
-    p[0] = at.x, p[1] = at.y, p[2] = at.z;
-    memcpy(p + 3, rot, 9 * sizeof(float));
+    if (trail_for != actor) trail_find(actor), frames = 0;
+    float to[3] = {at.x, at.y, at.z};
+    int kept = 0, back = 0, other = 0;
+    for (int k = 0; k < trail_spots; k++) {
+        int st = trail_spot[k].stride;
+        if (!mem_guest_readable(trail_spot[k].addr, 36)) continue;
+        volatile float *f = (volatile float *)(uintptr_t)trail_spot[k].addr;
+        int mine = near3(f, st, trail_wrote), home = near3(f, st, trail_home);
+        kept += mine, back += home && !mine, other += !mine && !home;
+        if (mine || home) f[0] = to[0], f[st] = to[1], f[2 * st] = to[2];
+    }
+    // (one line some frames in: which copies kept the last write, which the game set back, which hold other things)
+    if (++frames == 30 && kept_logged < 3)
+        kept_logged++, rt_log("mastercycle: the trail's %d places a frame later: %d kept the write, %d were set back "
+                              "to where the actor was made, %d hold something else", trail_spots, kept, back, other);
+    memcpy(trail_wrote, to, sizeof trail_wrote);
+    memcpy((void *)(uintptr_t)(actor + 0x2c0), rot, 9 * sizeof(float));
 }
 
 static void drive(Cpu *c, uint64_t actor) {
