@@ -984,42 +984,62 @@ static int can_mount(const char *cmd) {
         if (!strncmp(cmd, no[i], strlen(no[i]))) return 0;
     return 1;
 }
-// ---- wheel dust
-// While the bike rides on the ground a puff of the game's own dust is left at its rear wheel every DUST_EVERY_NS
-// (Link's foot dust; his skid smoke while it drifts): each puff is a small effect actor of this mod
-// (EftLoc_MasterCycleDust, EftLoc_MasterCycleDrift, made as the warp's actors are), sent away after DUST_LIFE_NS.
-// TOTK_MASTER_CYCLE_DUST=0: none.
+// ---- wheel effects
+// The bike's ground effects are small effect locator actors of this mod (made as the warp's actors are), each
+// playing one particle set:
+// - the trail: one actor kept at the rear wheel while the bike is on the ground (EftLoc_MasterCycleTrail,
+//   EftLoc_MasterCycleTrailDrift while it drifts). Its emitters give off particles by the distance they travel, so
+//   the trail's density follows the bike's speed and a standing bike raises nothing. The actor is moved by writing
+//   its position and rotation (actor +0x2b4, +0x2c0) every frame. Leaving the ground or changing kind lets go of
+//   the actor: it stays where it is for TRAIL_LINGER_NS so its particles live out, then it is sent away. A new one
+//   is made on the ground again: carrying one actor through a jump would count the jump as travelled ground.
+// - the landing puff (EftLoc_MasterCycleLand), a one-time burst where the bike comes down.
+// - TOTK_MASTER_CYCLE_TRAIL=0: the older puffs instead, a short-lived actor (EftLoc_MasterCycleDust,
+//   EftLoc_MasterCycleDrift) every DUST_EVERY_NS above DUST_MIN_V.
+// TOTK_MASTER_CYCLE_DUST=0: none of them.
 #define DUST_EVERY_NS 150000000ull
 #define DUST_LIFE_NS  900000000ull
-#define DUST_MIN_V    4.0f          // m/s: slower than this the wheel raises none
+#define DUST_MIN_V    4.0f          // m/s: slower than this the wheel raises no puff
 #define DUST_BACK     0.75f         // m from the bike's middle back to its rear wheel
-static int dust_on = 1;
-static struct { int state; uint64_t since; } dust_host[DUST_N];
+#define TRAIL_LINGER_NS 1300000000ull
+#define LAND_LIFE_NS    1200000000ull
+static int dust_on = 1, trail_on = 1;
+static struct { int state; uint64_t since, until; } dust_host[DUST_N];   // until: when it is sent away; 0: kept
 static uint64_t dust_last;
+static int trail_slot = -1;
+static const char *trail_kind;
 
 static void dust_reset(int i) {
     memset(blk->dust[i].handle, 0, sizeof blk->dust[i].handle);
     *(int32_t *)(blk->dust[i].handle + 0x18) = -1;
     dust_host[i].state = FX_NONE;
+    if (trail_slot == i) trail_slot = -1;
+}
+
+// The actor of a slot whose request was taken, else 0.
+static uint64_t dust_actor(int i) {
+    uint8_t *h = blk->dust[i].handle;
+    int32_t id = *(int32_t *)(h + 0x18);
+    uint64_t rec = id == -1 ? 0 : u64_at(guest(h) + 0x10), actor = 0;
+    if (rec && !(rec & 7) && mem_guest_readable(rec + 0x40, 0x10) && *(volatile int32_t *)(uintptr_t)(rec + 0x48) == id)
+        actor = u64_at(rec + 0x40);
+    if (actor && !(actor & 7) && mem_guest_readable(actor, 0x300) &&
+        *(volatile uint32_t *)(uintptr_t)(actor + 0x24) - 7 >= 5)
+        return actor;
+    return 0;
 }
 
 static void dust_end(Cpu *c, int i) {
     uint8_t *h = blk->dust[i].handle;
     if (dust_host[i].state == FX_OUT) {
-        int32_t id = *(int32_t *)(h + 0x18);
-        uint64_t rec = id == -1 ? 0 : u64_at(guest(h) + 0x10), actor = 0;
-        if (rec && !(rec & 7) && mem_guest_readable(rec + 0x40, 0x10) &&
-            *(volatile int32_t *)(uintptr_t)(rec + 0x48) == id)
-            actor = u64_at(rec + 0x40);
-        if (actor && !(actor & 7) && mem_guest_readable(actor, 0x300) &&
-            *(volatile uint32_t *)(uintptr_t)(actor + 0x24) - 7 >= 5)
-            rt_call(c, MOD_MAIN_BASE + FN_ACTOR_RETIRE, 2, actor, (uint64_t)0);
+        uint64_t actor = dust_actor(i);
+        if (actor) rt_call(c, MOD_MAIN_BASE + FN_ACTOR_RETIRE, 2, actor, (uint64_t)0);
         rt_call(c, MOD_MAIN_BASE + FN_LINK_DROP, 1, guest(h) + 8);
     }
     dust_reset(i);
 }
 
-// Once a frame: requests are taken when done, puffs are sent away when their time is up.
+// Once a frame: requests are taken when done, actors are sent away when their time is up.
 static void dust_step(Cpu *c) {
     uint64_t now = plat_now_ns();
     for (int i = 0; i < DUST_N; i++) {
@@ -1032,7 +1052,7 @@ static void dust_step(Cpu *c) {
             } else if (now - dust_host[i].since > 2 * DUST_LIFE_NS) {
                 dust_reset(i);
             }
-        } else if (dust_host[i].state == FX_OUT && now - dust_host[i].since > DUST_LIFE_NS) {
+        } else if (dust_host[i].state == FX_OUT && dust_host[i].until && now > dust_host[i].until) {
             dust_end(c, i);
         }
     }
@@ -1043,17 +1063,16 @@ static int dust_live(void) {
     return 0;
 }
 
-// A puff at a place, when one is due and a slot is free.
-static void dust_puff(Cpu *c, const char *name, V3 at) {
-    static int logged;
-    uint64_t now = plat_now_ns();
-    if (!dust_on || now - dust_last < DUST_EVERY_NS || !finite3(at)) return;
+// Asks for an effect actor at a place, turned as rot (nine floats, rows; null: not turned), sent away life_ns
+// later (0: kept until trail_drop). Returns its slot, or -1 when none is free or the game cannot make actors now.
+static int dust_spawn(Cpu *c, const char *name, V3 at, const float *rot, uint64_t life_ns) {
+    if (!finite3(at)) return -1;
     int i = 0;
     while (i < DUST_N && dust_host[i].state != FX_NONE) i++;
-    if (i == DUST_N) return;
+    if (i == DUST_N) return -1;
     uint64_t slot = MOD_MAIN_BASE + SPAWN_INST, inst = mem_guest_readable(slot, 8) ? u64_at(slot) : 0;
-    if (!inst || (inst & 7) || !mem_guest_readable(inst, 0x100)) return;
-    dust_last = now;
+    if (!inst || (inst & 7) || !mem_guest_readable(inst, 0x100)) return -1;
+    uint64_t now = plat_now_ns();
     dust_reset(i);
     snprintf(blk->dust[i].name, sizeof blk->dust[i].name, "%s", name);
     blk->dust[i].holder[0] = guest(blk->dust[i].name), blk->dust[i].holder[1] = 0;
@@ -1063,7 +1082,8 @@ static void dust_puff(Cpu *c, const char *name, V3 at) {
     *(uint64_t *)(f + 0x08) = frame + 0x50;   // as fx_show
     float *pf = (float *)(f + 0x60);
     pf[0] = at.x, pf[1] = at.y, pf[2] = at.z;
-    pf[3] = pf[7] = pf[11] = 1.0f;
+    if (rot) memcpy(pf + 3, rot, 9 * sizeof(float));
+    else pf[3] = pf[7] = pf[11] = 1.0f;
     pf[12] = pf[13] = pf[14] = 1.0f;
     *(uint64_t *)(f + 0x60 + 0x40) = guest(blk->empty);
     f[0x60 + 0x90] = 7;
@@ -1071,10 +1091,53 @@ static void dust_puff(Cpu *c, const char *name, V3 at) {
     uint64_t r = rt_call(c, MOD_MAIN_BASE + SPAWN_FN, 8, inst, guest(blk->dust[i].holder), frame + 0x60,
                          guest(blk->dust[i].handle), (uint64_t)1, (uint64_t)0, (uint64_t)0, (uint64_t)0);
     c->sp = sp0;
-    if (r & 1) dust_host[i].state = FX_PENDING, dust_host[i].since = now;
-    if (!logged) logged = 1, rt_log("mastercycle: the first dust puff (%s), accepted %u", name, (unsigned)(r & 0xff));
+    if (!(r & 1)) return -1;
+    dust_host[i].state = FX_PENDING, dust_host[i].since = now, dust_host[i].until = life_ns ? now + life_ns : 0;
+    return i;
 }
 
+// A puff at a place, when one is due and a slot is free.
+static void dust_puff(Cpu *c, const char *name, V3 at) {
+    static int logged;
+    uint64_t now = plat_now_ns();
+    if (now - dust_last < DUST_EVERY_NS) return;
+    int i = dust_spawn(c, name, at, 0, DUST_LIFE_NS);
+    if (i >= 0) dust_last = now;
+    if (!logged) logged = 1, rt_log("mastercycle: the first dust puff (%s), slot %d", name, i);
+}
+
+// Lets go of the trail's actor: it stays where it is and is sent away once its particles have lived out.
+static void trail_drop(void) {
+    if (trail_slot >= 0) dust_host[trail_slot].until = plat_now_ns() + TRAIL_LINGER_NS;
+    trail_slot = -1, trail_kind = 0;
+}
+
+// Once a frame from drive: kind names the trail's actor for the ground the bike is on (null: none, it is in the
+// air), at is the rear wheel's place on the ground and rot the bike's rotation.
+static void trail_step(Cpu *c, const char *kind, V3 at, const float *rot) {
+    static int logged, moved_logged;
+    if (trail_slot >= 0 && dust_host[trail_slot].state == FX_NONE) trail_slot = -1, trail_kind = 0;   // not made
+    if (trail_slot >= 0 && (!kind || strcmp(kind, trail_kind))) trail_drop();
+    if (!kind || !finite3(at)) return;
+    if (trail_slot < 0) {
+        static uint64_t tried;
+        uint64_t now = plat_now_ns();
+        if (now - tried < 100000000ull) return;   // a full pool or a refusal is not asked again every frame
+        tried = now;
+        trail_slot = dust_spawn(c, kind, at, rot, 0);
+        trail_kind = trail_slot >= 0 ? kind : 0;
+        if (logged < 4) logged++, rt_log("mastercycle: trail %s, slot %d", kind, trail_slot);
+        return;
+    }
+    uint64_t actor = dust_host[trail_slot].state == FX_OUT ? dust_actor(trail_slot) : 0;
+    if (!actor || !mem_guest_readable(actor + 0x2b4, 0x30)) return;
+    float *p = (float *)(uintptr_t)(actor + 0x2b4);
+    if (!moved_logged)
+        moved_logged = 1, rt_log("mastercycle: the trail's actor is moved: it was at %.2f %.2f %.2f, the wheel is at "
+                                 "%.2f %.2f %.2f", p[0], p[1], p[2], at.x, at.y, at.z);
+    p[0] = at.x, p[1] = at.y, p[2] = at.z;
+    memcpy(p + 3, rot, 9 * sizeof(float));
+}
 
 static void drive(Cpu *c, uint64_t actor) {
     static uint64_t last_ns, last_log;
@@ -1414,8 +1477,17 @@ static void drive(Cpu *c, uint64_t actor) {
     if (player) ride_pose(c, player, seated, seated, dot(vel, fwd_h), trick);
     bike_pose(c, actor, dot(vel, fwd_h), seated ? steer : 0);
     snd_ride(1, seated, dot(vel, fwd_h), drive_vmax, s_gas, s_brake, drifting, wheelie, airborne, vel.y, s_empty, s_jump);
-    if (!airborne && fabsf(dot(vel, fwd_h)) > DUST_MIN_V)
-        dust_puff(c, drifting ? "EftLoc_MasterCycleDrift" : "EftLoc_MasterCycleDust", sub(pos, mul(fwd_h, DUST_BACK)));
+    if (dust_on) {
+        static int was_airborne;
+        V3 wheel = sub(pos, mul(fwd_h, DUST_BACK));
+        if (trail_on) {
+            trail_step(c, airborne ? 0 : drifting ? "EftLoc_MasterCycleTrailDrift" : "EftLoc_MasterCycleTrail", wheel, r);
+            if (was_airborne && !airborne) dust_spawn(c, "EftLoc_MasterCycleLand", pos, r, LAND_LIFE_NS);
+        } else if (!airborne && fabsf(dot(vel, fwd_h)) > DUST_MIN_V) {
+            dust_puff(c, drifting ? "EftLoc_MasterCycleDrift" : "EftLoc_MasterCycleDust", wheel);
+        }
+        was_airborne = airborne;
+    }
     // standing still, B goes to the game, which lets Link off the steering-stick seat as on any Zonai vehicle;
     // while it moves B is the brake and drift
     let_b_through = fabsf(dot(vel, fwd_h)) < 1.0f && fabsf(speed) < 1.0f;
@@ -1434,6 +1506,7 @@ static void frame_step(Cpu *c) {
     Cpu saved = *c;   // an inline point: the game's registers come back as they were
     fx_step(c);
     dust_step(c);
+    if (bike_state != BIKE_LINKED && trail_slot >= 0) trail_drop();   // no bike, or a new one on its way
     if (bike_state == BIKE_NONE) {
         *c = saved;
         return;
@@ -1580,6 +1653,8 @@ void mastercycle_attach(void) {
         link_warp = !(wt && *wt == '0');
         const char *du = cfg_get("TOTK_MASTER_CYCLE_DUST");
         dust_on = !(du && *du == '0');
+        const char *tr = cfg_get("TOTK_MASTER_CYCLE_TRAIL");
+        trail_on = !(tr && *tr == '0');
         const char *fight = cfg_get("TOTK_MASTER_CYCLE_FIGHT");
         if (fight && !strcmp(fight, "1")) {
             if (rt_inline_host(FIGHT_MOUNT, fight_mount))
