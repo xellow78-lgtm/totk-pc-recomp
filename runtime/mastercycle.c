@@ -1008,6 +1008,11 @@ static struct { int state; uint64_t since, until; } dust_host[DUST_N];   // unti
 static uint64_t dust_last;
 static int trail_slot = -1;
 static const char *trail_kind;
+// The ground the effects are for. The bike code cannot tell yet what the bike rides on, so it is the plain smoke
+// unless TOTK_MASTER_CYCLE_GROUND names one of Snow, Sand, Soil, Stone, Water, Wet or Mud (to look at those sets):
+// the actors are then EftLoc_MasterCycleTrail<ground>, ...TrailDrift<ground> and ...Land<ground>.
+static char trail_name[48] = "EftLoc_MasterCycleTrail", drift_name[48] = "EftLoc_MasterCycleTrailDrift",
+            land_name[48] = "EftLoc_MasterCycleLand";
 
 static void dust_reset(int i) {
     memset(blk->dust[i].handle, 0, sizeof blk->dust[i].handle);
@@ -1502,8 +1507,8 @@ static void drive(Cpu *c, uint64_t actor) {
         static int was_airborne;
         V3 wheel = sub(pos, mul(fwd_h, DUST_BACK));
         if (trail_on) {
-            trail_step(c, airborne ? 0 : drifting ? "EftLoc_MasterCycleTrailDrift" : "EftLoc_MasterCycleTrail", wheel, r);
-            if (was_airborne && !airborne) dust_spawn(c, "EftLoc_MasterCycleLand", pos, r, LAND_LIFE_NS);
+            trail_step(c, airborne ? 0 : drifting ? drift_name : trail_name, wheel, r);
+            if (was_airborne && !airborne) dust_spawn(c, land_name, pos, r, LAND_LIFE_NS);
         } else if (!airborne && fabsf(dot(vel, fwd_h)) > DUST_MIN_V) {
             dust_puff(c, drifting ? "EftLoc_MasterCycleDrift" : "EftLoc_MasterCycleDust", wheel);
         }
@@ -1676,6 +1681,17 @@ void mastercycle_attach(void) {
         dust_on = !(du && *du == '0');
         const char *tr = cfg_get("TOTK_MASTER_CYCLE_TRAIL");
         trail_on = !(tr && *tr == '0');
+        const char *gr = cfg_get("TOTK_MASTER_CYCLE_GROUND");
+        static const char *const grounds[] = {"Snow", "Sand", "Soil", "Stone", "Water", "Wet", "Mud"};
+        for (size_t g = 0; gr && g < sizeof grounds / sizeof *grounds; g++) {
+            const char *a = gr, *b = grounds[g];
+            while (*a && *b && (*a | 0x20) == (*b | 0x20)) a++, b++;
+            if (*a || *b) continue;
+            snprintf(trail_name, sizeof trail_name, "EftLoc_MasterCycleTrail%s", grounds[g]);
+            snprintf(drift_name, sizeof drift_name, "EftLoc_MasterCycleTrailDrift%s", grounds[g]);
+            snprintf(land_name, sizeof land_name, "EftLoc_MasterCycleLand%s", grounds[g]);
+            rt_log("mastercycle: ground effects forced to %s", grounds[g]);
+        }
         const char *fight = cfg_get("TOTK_MASTER_CYCLE_FIGHT");
         if (fight && !strcmp(fight, "1")) {
             if (rt_inline_host(FIGHT_MOUNT, fight_mount))
