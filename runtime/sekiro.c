@@ -805,10 +805,31 @@ static void point_equip_message(Cpu *c) {
     c->x[8] = keep && !took ? MSG_BROKEN : MSG_IGNORED;
 }
 
+// ---- The Twilight Princess skills' trace (tp_trace, default 1 while their rules are being brought over from the
+// Breath of the Wild build): which animation command Link plays, and what each hit takes off an enemy while he plays
+// it, as the game counts it, before the posture's scaling. The log then shows each skill's command and its damage
+// beside a plain swing's. The command is read as mastercycle.c reads it (player_as, as_command): Link's animation
+// sequence component is [[[[player+0x228]+0x40]+0x18]+0x18], its commands an array at +0x20 with the count at +0x18,
+// a command's name the string at +0x10 of the first.
+static int g_tp_trace;
+static char g_link_cmd[48];   // Link's command at the last look ("" none read)
+static void link_command(char out[48]) {
+    static const uint32_t step[] = {0x228, 0x40, 0x18, 0x18};
+    uint64_t a = g_player, arr, e, name;
+    int n = 0;
+    out[0] = 0;
+    for (unsigned i = 0; i < sizeof step / sizeof *step; i++)
+        if (!a || !safe64(a + step[i], &a) || !a || (a & 7)) return;
+    if (!rd32(a + 0x18, &n) || n <= 0 || !safe64(a + 0x20, &arr) || !safe64(arr, &e) || !safe64(e + 0x10, &name)) return;
+    if (!name || !mem_guest_readable(name, 48)) return;
+    memcpy(out, (const void *)(uintptr_t)name, 47);
+    out[47] = 0;
+}
+
 // Every pad read: hits on the known enemies (a life drop) and the drain; an enemy whose actor no longer reads, or
 // whose life is 0, is forgotten.
 void sekiro_tick(void) {
-    if (!g_on && !g_kb && !g_durbar) return;
+    if (!g_on && !g_kb && !g_durbar && !g_tp_trace) return;
     uint64_t now = plat_now_ms();
     static uint64_t last;
     if (now - last < 33) return;         // 30 looks a second: a parry flag lasts a few frames, every read asks the OS
@@ -823,6 +844,14 @@ void sekiro_tick(void) {
     }
     g_play = !menu_cursor_game_menu();
     if (g_kb || g_durbar) kb_look(now);
+    if (g_tp_trace && g_player) {
+        char cmd[48];
+        link_command(cmd);
+        if (strcmp(cmd, g_link_cmd)) {
+            memcpy(g_link_cmd, cmd, sizeof cmd);
+            rt_log("tp: Link's animation command: %s", *cmd ? cmd : "(none)");
+        }
+    }
     plat_mutex_lock(&lock);
     for (int i = 0; i < NACT; i++) {
         Enemy *e = &en[i];
@@ -839,6 +868,12 @@ void sekiro_tick(void) {
         }
         e->seen_ms = now;
         if (!e->named && !e->reclassed && g_name_word >= 0) e->reclassed = 1, e->maxlife = maxl, classify(e);
+        if (g_tp_trace && e->life > 0 && life < e->life) {
+            char en_name[48] = "?";
+            name_of(e->actor, en_name, sizeof en_name);
+            rt_log("tp: hit on %s: the game took %d (life %d -> %d of %d) while Link plays %s", en_name, e->life - life,
+                   e->life, life, maxl, *g_link_cmd ? g_link_cmd : "(none)");
+        }
         if (e->other || !g_on) {   // its damage and posture are the game's own (all of them with the posture off)
             e->life = life, e->maxlife = maxl;
             continue;
@@ -889,6 +924,7 @@ void sekiro_init(void) {
                                               : "off (MS_KEEP=0), break messages logged only");
     // The Kubikiribocho's mending needs the receive point (which enemies are being hit) and works with the posture off.
     g_kb = rt_knob("KUBIKIRI", "1") != 0, g_kb_trace = rt_knob("KUBIKIRI_TRACE", "0") != 0;
+    g_tp_trace = rt_knob("TP_TRACE", "1") != 0;
     g_durbar = rt_knob("DURABILITY_BAR", "1") != 0;   // needs only the equipment message point, set above
     int recv = g_on || g_kb ? rt_inline_host(0x616f3c, point_receive) : 0;
     if (g_kb && !recv) g_kb = 0, rt_log("kubikiri: the receive point is not built in; the blade does not mend");

@@ -443,6 +443,7 @@ static const char *const known[] = {
     "TEX_RELEASED_MIB",
     "TEX_VRAM_PRESSURE",
     "TIMER_1MS",
+    "TP_TRACE",
     "TRACE",
     "TXD_TRANSPOSE",
     "UBO_SNAPSHOT",
