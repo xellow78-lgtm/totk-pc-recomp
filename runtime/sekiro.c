@@ -862,6 +862,7 @@ static void link_command(char out[48]) {
 enum { TP_NONE, TP_BACK_SLICE, TP_HELM_SPLITTER, TP_ENDING_BLOW, TP_MORTAL_DRAW };
 static const char *const TP_NAME[] = {"none", "Back Slice", "Helm Splitter", "Ending Blow",
                                       "Ending Blow or Mortal Draw (the Master Sword)"};
+// (the game's own attack on that command is recorded too, as "none")
 static const float TP_MULT[] = {1.0f, 1.5f, 2.1f, 2.0f, 1.0f};
 #define TP_BEFORE_MS 2000   // a side hop or a jump this long before the attack's command belongs to it
 #define TP_AFTER_MS 300     // a hit seen this long after the command ended is still the skill's (30 looks a second)
@@ -871,7 +872,7 @@ static struct { char cmd[24]; uint64_t ms; } tp_hist[8];   // the commands befor
 static int g_tp_skill;                 // the skill of the CutAfterJump that plays or last played
 static uint64_t g_tp_start, g_tp_end;  // when its command began, and ended (0: it plays)
 static void tp_command(const char *cmd, uint64_t now) {
-    if (g_tp_skill && !g_tp_end) g_tp_end = now;
+    if (g_tp_start && !g_tp_end) g_tp_end = now;
     if (!strcmp(cmd, "CutAfterJump")) {
         int skill = -1;
         for (unsigned i = 0; i < sizeof tp_hist / sizeof *tp_hist && skill < 0; i++) {
@@ -904,6 +905,46 @@ static void tp_command(const char *cmd, uint64_t now) {
     snprintf(tp_hist[0].cmd, sizeof tp_hist[0].cmd, "%s", cmd);
     tp_hist[0].ms = now;
 }
+// The record of a skill (tp_record, default 1 while the skills are being brought over): at every look while the
+// attack's command plays, one line with what can be read of the motion. Link's bones are not known here, only actors'
+// matrices, so the line has Link's place and facing in the world, the sword's place and two of its axes in Link's own
+// frame (the sword's actor follows his hand while drawn and hangs in its sheath otherwise), and the nearest tracked
+// enemy's place in Link's frame. From it: a sheathed sword against a drawn one at the start (the Mortal Draw against
+// the Ending Blow), each skill's own motion, and how Link moves about the enemy in a Back Slice. The first
+// TP_RECORDS skills of a run.
+#define TP_RECORDS 80
+static int g_tp_record, g_tp_recorded;
+static void to_frame(const float m[12], const float w[3], float out[3]) {   // a world direction in the frame of m
+    for (int k = 0; k < 3; k++) out[k] = w[0] * m[k] + w[1] * m[4 + k] + w[2] * m[8 + k];
+}
+static void tp_record(uint64_t now) {
+    static uint64_t of;   // the skill (its start) the count was last raised for
+    float lm[12], wm[12], d[3], sp[3] = {0}, ay[3] = {0}, az[3] = {0}, ep[3] = {0}, t[3];
+    if (!g_tp_record || !g_tp_start || g_tp_end || now - g_tp_start > TP_LONGEST_MS || !place_m(g_player, lm)) return;
+    if (of != g_tp_start) {
+        if (g_tp_recorded >= TP_RECORDS) return;
+        of = g_tp_start, g_tp_recorded++;
+    }
+    int sword = g_weapon_actor && place_m(g_weapon_actor, wm), foe = 0;
+    if (sword) {
+        d[0] = wm[3] - lm[3], d[1] = wm[7] - lm[7], d[2] = wm[11] - lm[11];
+        to_frame(lm, d, sp);
+        float y[3] = {wm[1], wm[5], wm[9]}, z[3] = {wm[2], wm[6], wm[10]};
+        to_frame(lm, y, ay), to_frame(lm, z, az);
+    }
+    float best = 1e9f;
+    for (int i = 0; i < NACT; i++) {   // (read without the lock: a record line may show an enemy one look late)
+        if (!en[i].actor || en[i].other || !place(en[i].actor, t)) continue;
+        d[0] = t[0] - lm[3], d[1] = t[1] - lm[7], d[2] = t[2] - lm[11];
+        float dd = d[0] * d[0] + d[2] * d[2];
+        if (dd < best) best = dd, foe = 1, to_frame(lm, d, ep);
+    }
+    rt_log("tp: rec %d %s t %llu link %.2f %.2f %.2f face %.3f %.3f sword %d %.2f %.2f %.2f y %.2f %.2f %.2f z %.2f %.2f %.2f "
+           "foe %d %.2f %.2f %.2f", g_tp_recorded, TP_NAME[g_tp_skill], (unsigned long long)(now - g_tp_start), lm[3], lm[7],
+           lm[11], lm[2], lm[10], sword, sp[0], sp[1], sp[2], ay[0], ay[1], ay[2], az[0], az[1], az[2], foe, ep[0], ep[1],
+           ep[2]);
+}
+
 // What a hit seen now is multiplied by: the skill's, while its command plays or has just ended.
 static float tp_mult(uint64_t now, const char **what) {
     if (!g_tp_on || !g_tp_skill || now - g_tp_start > TP_LONGEST_MS || (g_tp_end && now - g_tp_end > TP_AFTER_MS)) return 1.0f;
@@ -937,6 +978,7 @@ void sekiro_tick(void) {
             if (g_tp_trace) rt_log("tp: Link's animation command: %s", *cmd ? cmd : "(none)");
             if (g_tp_on) tp_command(cmd, now);
         }
+        tp_record(now);
     }
     plat_mutex_lock(&lock);
     for (int i = 0; i < NACT; i++) {
@@ -1030,6 +1072,7 @@ void sekiro_init(void) {
     g_kb = rt_knob("KUBIKIRI", "1") != 0, g_kb_trace = rt_knob("KUBIKIRI_TRACE", "0") != 0;
     g_tp_trace = rt_knob("TP_TRACE", "0") != 0;
     g_tp_on = rt_knob("TP_SKILLS", "1") != 0;
+    g_tp_record = g_tp_on && rt_knob("TP_RECORD", "1") != 0;
     if (g_tp_on) rt_log("tp: the skills' damage on (Ending Blow x%.1f, Helm Splitter x%.1f, Back Slice x%.1f of the hit)",
                         TP_MULT[TP_ENDING_BLOW], TP_MULT[TP_HELM_SPLITTER], TP_MULT[TP_BACK_SLICE]);
     g_durbar = rt_knob("DURABILITY_BAR", "1") != 0;   // needs only the equipment message point, set above
