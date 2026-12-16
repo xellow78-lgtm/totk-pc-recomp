@@ -1254,6 +1254,18 @@ set ability  TOTK_ABILITY_GUARD  1
 site ability main 1bd01c4 f9400115 947c3f67            # ldr x21, [x8] -> bl page+0xf60
 site ability main 1bd01c8 b4000155 aa0903f5 b4000155   # cbz x21 -> mov x21, x9; cbz x21
 
+# Layout animation walk (runtime/anim_guard.c). main+0x1fbb50 advances the animations bound to a UI layout by walking
+# their list from the head at object+0x70 (x21), the saved next node in x25, until x25 is the head again. A node
+# unlinked while the walk holds it links to itself, and the walk then spins forever on it: a freeze in a fight, with
+# a job worker at 100% CPU here and the main thread waiting for it. The loop's end becomes a call that returns the
+# next node, or 0 when the walk ends or should (the next node is the one just handled, or the walk ran past 16384
+# nodes), in place of the mov x24, x25; mov x24, x0 and cbnz x0 replace the b.ne. The cmp stays: a site's
+# alternatives write the same flags, and nothing reads these once the b.ne is gone. x0 is dead at the loop's end on
+# every path, x30 is saved by the prologue.
+set animwalk TOTK_ANIM_WALK_GUARD 1
+site animwalk main 1fbc58 aa1903f8 94e39002            # mov x24, x25 -> bl page+0xc60
+site animwalk main 1fbc5c 54fffb21 aa0003f8 b5fffb20   # b.ne 0x1fbbc0 -> mov x24, x0; cbnz x0, 0x1fbbc0
+
 # Model scene report rows (WoE, daniel-madrid-07/weeping-of-the-empire, MIT, games/totk/patches/sites_v143.py
 # reportguard; their #52 and #73: crashes while using Ultrahand and aiming). gsys::ModelScene::calcGPU_ is inlined in
 # main+0xa1f84; its per-object loop (0xa22bc..0xa234c) takes the object's report handle h (int16 at obj+0x98 + 2 * side),
@@ -1421,3 +1433,22 @@ site exitbtn main edd350 97f1841c 94b00ab0  # bl 0xb3e3c0 (message lookup) -> pa
 site exitbtn main 2192efc 97a6ad31 946533c5  # bl 0xb3e3c0 (message lookup) -> page+0xe10
 site exitbtn main 2193044 97a6acdf 94653373  # bl 0xb3e3c0 (message lookup) -> page+0xe10
 site exitbtn main 2b79e80 977f1150 943d97e4  # bl 0xb3e3c0 (message lookup) -> page+0xe10
+
+# (personal build, 0.5.3) These host functions sat at page+0xe00 to +0xe50 in the 0.5.1 build; 0.5.3 gave +0xe10 to
+# +0xe30 to its Exit to Desktop button (above), so they moved to page+0xc00 to +0xc50, and the animation walk's to +0xc60.
+# The port's settings in the game's options screen (runtime/game_menu.c): the options list's count adds the port's
+# rows to the list, and the texts and values of the screen's rows go to host functions that answer for the port's rows
+# and call the game's functions for the game's own. Only calls inside the options screen and its row classes.
+set gamemenu TOTK_GAME_MENU      1
+site gamemenu main 218bba4 97fbf81c 94655017   # builder: list count: bl 0x2089c14 -> page+0xc00
+site gamemenu main 218c5fc 97fbf586 94654d81   # row setup: list count: bl 0x2089c14 -> page+0xc00
+site gamemenu main 218d120 97fbf2bd 94654ab8   # focus: list count: bl 0x2089c14 -> page+0xc00
+site gamemenu main 218d41c 97fbf1fe 946549f9   # refresh: list count: bl 0x2089c14 -> page+0xc00
+site gamemenu main 212c720 97a9dee8 9466cd3c   # toggle row: label: bl 0xba42c0 -> page+0xc10
+site gamemenu main 212bf88 97a9e0ce 9466cf22   # selection row: label: bl 0xba42c0 -> page+0xc10
+site gamemenu main 212c144 97a9e05f 9466ceb3   # selection row: choice: bl 0xba42c0 -> page+0xc10
+site gamemenu main 218c7a8 97a85ec6 94654d1a   # description: bl 0xba42c0 -> page+0xc10
+site gamemenu main 212c77c 97a309bd 9466cd29   # toggle row: get bool: bl 0x9eee70 -> page+0xc20
+site gamemenu main 212c898 979fdd22 9466cce6   # toggle row: set bool: bl 0x923d20 -> page+0xc30
+site gamemenu main 212bfe4 97a150a9 9466cf17   # selection row: get enum: bl 0x980288 -> page+0xc40
+site gamemenu main 212c5a0 97810f1c 9466cdac   # selection row: set enum: bl 0x170210 -> page+0xc50
