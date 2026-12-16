@@ -1144,7 +1144,8 @@ static void note_camera(const VkExec *ex) {
         }
         D.cam_addr = b->addr;
         D.cam_dr[0] = ex->depth_range[0], D.cam_dr[1] = ex->depth_range[1];
-        sekiro_camera(b->addr, z->width, 1);   // sekiro.c: the posture bars are placed with the scene's camera
+        // sekiro.c places the posture bars with the scene's camera: the view-projection, rows 3-6 of the block
+        sekiro_camera(b->addr + 48, z->width, 1);
     }
 }
 
@@ -1152,7 +1153,7 @@ void vk_dlaa_draw(VkExec *ex) {
     if (!track()) {   // no scene is followed: sekiro.c takes the camera of the widest depth target for its bars
         const p_bind_buf *b = &ex->ubo[0][1];
         if (b->size == CAM_BLOCK && b->addr && ex->depth.image && ex->depth.format == VK_FORMAT_D32_SFLOAT)
-            sekiro_camera(b->addr, ex->depth.width, 0);
+            sekiro_camera(b->addr + 48, ex->depth.width, 0);   // rows 3-6: the view-projection
         return;
     }
     if (ended_at(ex)) return;

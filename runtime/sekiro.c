@@ -357,6 +357,7 @@ static int g_cam_busy;             // one replay thread copies at a time; anothe
 // game writes a frame's camera to one address and thousands of draws name it, and the copy asks the OS whether the
 // block reads.
 #define CAM_MS 4
+// addr: the view-projection itself, 64 bytes (the block's rows 3-6, at +48 of the block).
 void sekiro_camera(uint64_t addr, uint32_t depth_w, int scene) {
     if (!g_bar) return;
     if (!scene && (g_cam_scene || depth_w < g_cam_w)) return;
