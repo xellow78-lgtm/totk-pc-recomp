@@ -826,6 +826,70 @@ static void link_command(char out[48]) {
     out[47] = 0;
 }
 
+// Where the clip a command plays is kept (a diagnostic, tp_trace): the mod's skills run on the game's own commands
+// (the Back Slice, the Helm Splitter and the Ending Blow all show as CutAfterJump), so a command's name does not say
+// which skill plays; the mod's clips do (TP_BackSlice_L, TP_HelmSplitter, ...). At a change to an attack's command,
+// the command's object and what it points to, TP_DEPTH pointers down, are searched for a string that begins with "TP_",
+// and each find is logged with the offsets that led to it. The first TP_SCANS changes only: a search can take some
+// milliseconds on the game's thread.
+#define TP_SCANS 60
+#define TP_DEPTH 4
+// A page's answer is kept for the length of one search (the game does not free the animation's memory meanwhile, and
+// a wrong answer would fault): a search then asks the OS once a page, not once an address.
+static struct { uint64_t page; int ok; } tp_pages[256];
+static int tp_ok(uint64_t a, uint32_t n) {
+    for (uint64_t pg = a >> 12; pg <= (a + n - 1) >> 12; pg++) {
+        unsigned h = (unsigned)(pg * 0x9e3779b1u) >> 24;
+        if (tp_pages[h].page != pg) tp_pages[h].page = pg, tp_pages[h].ok = mem_guest_readable(pg << 12, 0x1000);
+        if (!tp_pages[h].ok) return 0;
+    }
+    return 1;
+}
+static int tp_str(uint64_t a, char out[40]) {
+    if (a < 0x10000 || a >> 40 || !tp_ok(a, 40)) return 0;
+    const char *s = (const char *)(uintptr_t)a;
+    if (s[0] != 'T' || s[1] != 'P' || s[2] != '_') return 0;
+    int n = 0;
+    while (n < 39 && s[n] > 0x20 && s[n] < 0x7f) out[n] = s[n], n++;
+    out[n] = 0;
+    return n >= 5;
+}
+static int tp_found;
+static void tp_walk(uint64_t obj, int depth, uint32_t path[TP_DEPTH], int scan, const char *cmd) {
+    static const uint32_t W[TP_DEPTH] = {0x140, 0x100, 0x100, 0x80};
+    if (!tp_ok(obj, W[depth])) return;
+    for (uint32_t o = 0; o < W[depth] && tp_found < 8; o += 8) {
+        uint64_t p = *(volatile uint64_t *)(uintptr_t)(obj + o);
+        char s[40];
+        path[depth] = o;
+        if (tp_str(p, s)) {
+            tp_found++;
+            char where[64] = "";
+            for (int i = 0, n = 0; i <= depth; i++) n += snprintf(where + n, sizeof where - (size_t)n, "+%#x ", path[i]);
+            rt_log("tp: scan %d (%s): %s at command %s(each + is one pointer further)", scan, cmd, s, where);
+        } else if (depth + 1 < TP_DEPTH && p >= 0x10000 && !(p >> 40) && !(p & 7) && p != obj) {
+            tp_walk(p, depth + 1, path, scan, cmd);
+        }
+    }
+}
+static void tp_scan(const char *cmd) {
+    static int scans;
+    static const uint32_t step[] = {0x228, 0x40, 0x18, 0x18};
+    uint64_t a = g_player, arr, e;
+    if (scans >= TP_SCANS || (strncmp(cmd, "Cut", 3) && strncmp(cmd, "Charge", 6) && strncmp(cmd, "WeaponEquip", 11))) return;
+    for (unsigned i = 0; i < sizeof step / sizeof *step; i++)
+        if (!a || !safe64(a + step[i], &a) || !a || (a & 7)) return;
+    if (!safe64(a + 0x20, &arr) || !safe64(arr, &e) || !e) return;
+    scans++;
+    memset(tp_pages, 0, sizeof tp_pages);
+    tp_found = 0;
+    uint32_t path[TP_DEPTH] = {0};
+    uint64_t t0 = plat_now_ns();
+    tp_walk(e, 0, path, scans, cmd);
+    if (!tp_found) rt_log("tp: scan %d (%s): no TP_ clip name within %d pointers of the command (%.1f ms)", scans, cmd,
+                          TP_DEPTH, (double)(plat_now_ns() - t0) / 1e6);
+}
+
 // Every pad read: hits on the known enemies (a life drop) and the drain; an enemy whose actor no longer reads, or
 // whose life is 0, is forgotten.
 void sekiro_tick(void) {
@@ -850,6 +914,7 @@ void sekiro_tick(void) {
         if (strcmp(cmd, g_link_cmd)) {
             memcpy(g_link_cmd, cmd, sizeof cmd);
             rt_log("tp: Link's animation command: %s", *cmd ? cmd : "(none)");
+            tp_scan(cmd);
         }
     }
     plat_mutex_lock(&lock);
