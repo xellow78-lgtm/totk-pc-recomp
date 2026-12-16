@@ -143,6 +143,7 @@ static const char *const known[] = {
     "DURABILITY_BAR",
     "DYNAMIC_RES",
     "DYN_DELTA",
+    "ENEMY_HP",
     "EXEFS",
     "EXIT_BUTTONS",
     "FEEDBACK",

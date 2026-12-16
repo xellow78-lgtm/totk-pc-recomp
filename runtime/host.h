@@ -375,7 +375,9 @@ void looks_pouch(int pouch, uint64_t buttons);             // looks.c: a pad rea
 void sekiro_init(void);                                    // sekiro.c, at boot
 void sekiro_tick(void);                                    // sekiro.c: a pad read (posture bookkeeping, the bars' values)
 void sekiro_camera(uint64_t addr, uint32_t depth_w, int scene);      // sekiro.c: a scene draw's view-projection (vk_dlaa.c)
-typedef struct { float nx, ny, fill; int broken; } SekiroBar;   // a posture bar: ndc of its centre, 0..1 full
+// What is shown over an enemy's head: ndc of its centre; the posture bar if bar (0..1 full, broken: just broken) and
+// its life of its full life in numbers if maxl
+typedef struct { float nx, ny, fill; int broken, bar, life, maxl; } SekiroBar;
 int sekiro_bars(SekiroBar *out, int max);                  // sekiro.c: this frame's bars (ui/menu.cpp)
 int durability_bar(int *life, int *maxl);                  // sekiro.c: the weapon Link carries, 0 if none or not in play
 int shield_bar(int *life, int *maxl);                      // sekiro.c: the shield Link carries, the same way

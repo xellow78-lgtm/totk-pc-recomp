@@ -112,6 +112,7 @@ typedef struct {
     uint8_t cls, tier, verb, named, reclassed, other, fixed;   // fixed: deflects to break set by the species   // other: named, but not Enemy_* (an ore, a crate, a horse)   // named: the class came from the name (else from the life, until the name reads)
     uint64_t last_ms, deflect_ms, seen_ms, broken_ms;
     uint64_t tp_start;   // the skill (its g_tp_start) whose multiple this enemy has had
+    uint64_t hp_ms;      // its last loss of life, for the numbers over its head (sekiro_bars)
 } Enemy;
 
 static int g_on, g_trace, g_boss_half;
@@ -348,6 +349,8 @@ static void point_attacker_verb(Cpu *c) {
 // for a bar. Two copies, so the present thread never reads one half written.
 static float g_cam[2][16];
 static int g_cam_i = -1, g_bar, g_scan, g_bar_player;
+static int g_hp;   // enemy_hp (default 1): an enemy's life and full life in numbers over its head (sekiro_bars)
+static int g_tp_on;   // tp_skills: the Twilight Princess skills' damage (tp_command)
 static uint32_t g_cam_w;
 static int g_cam_scene;            // a camera named as the scene's has come: the widest-depth guesses are left out
 static uint64_t g_cam_addr, g_cam_ms;   // the block last copied, and when
@@ -360,7 +363,7 @@ static int g_cam_busy;             // one replay thread copies at a time; anothe
 #define CAM_MS 4
 // addr: the view-projection itself, 64 bytes (the block's rows 3-6, at +48 of the block).
 void sekiro_camera(uint64_t addr, uint32_t depth_w, int scene) {
-    if (!g_bar) return;
+    if (!g_bar && !g_hp) return;
     if (!scene && (g_cam_scene || depth_w < g_cam_w)) return;
     uint64_t t = plat_now_ms();
     if (addr == __atomic_load_n(&g_cam_addr, __ATOMIC_RELAXED) && t - __atomic_load_n(&g_cam_ms, __ATOMIC_RELAXED) < CAM_MS) return;
@@ -458,8 +461,10 @@ static int place(uint64_t actor, float t[3]) {
 // The bars of this frame for the menu overlay (ui/menu.cpp, sekiro_draw): the enemies with posture, or broken in the
 // last BAR_BROKEN_MS, in front of the camera, HEAD of its class above its feet.
 #define BAR_BROKEN_MS 1500
+#define HP_SHOW_MS 10000
 int sekiro_bars(SekiroBar *out, int max) {
-    if (!g_on || !g_bar || __atomic_load_n(&g_cam_i, __ATOMIC_ACQUIRE) < 0) return 0;
+    if ((!g_on || !g_bar) && !g_hp) return 0;
+    if (__atomic_load_n(&g_cam_i, __ATOMIC_ACQUIRE) < 0) return 0;
     uint64_t now = plat_now_ms();
     int n = 0;
     float t[3], nx, ny;
@@ -467,7 +472,10 @@ int sekiro_bars(SekiroBar *out, int max) {
     for (int i = 0; i < NACT && n < max; i++) {
         Enemy *e = &en[i];
         int broken = e->broken_ms && now - e->broken_ms < BAR_BROKEN_MS;
-        if (!e->actor || e->other || (e->posture < 0.5 && !broken)) continue;
+        int bar = g_on && g_bar && (e->posture >= 0.5 || broken);
+        // its life in numbers (enemy_hp): for HP_SHOW_MS after a hit or a deflect, and while its posture bar shows
+        int hp = g_hp && e->life > 0 && e->maxlife > 0 && (bar || (e->hp_ms && now - e->hp_ms < HP_SHOW_MS));
+        if (!e->actor || e->other || (!bar && !hp)) continue;
         int ok_place = place(e->actor, t);
         if (!e->place_logged) {
             e->place_logged = 1;
@@ -477,12 +485,13 @@ int sekiro_bars(SekiroBar *out, int max) {
         if (!ok_place) continue;
         t[1] += HEAD[e->cls];
         if (!project(t, &nx, &ny)) continue;
-        out[n++] = (SekiroBar){nx, ny, broken ? 1.0f : (float)(e->posture / MAXP), broken};
+        out[n++] = (SekiroBar){nx, ny, broken ? 1.0f : (float)(e->posture / MAXP), broken, bar, hp ? e->life : 0,
+                               hp ? e->maxlife : 0};
     }
     plat_mutex_unlock(&lock);
     if (g_bar_player && n < max && g_player && place(g_player, t)) {   // test: a half bar over Link
         t[1] += 2.0f;
-        if (project(t, &nx, &ny)) out[n++] = (SekiroBar){nx, ny, 0.5f, 0};
+        if (project(t, &nx, &ny)) out[n++] = (SekiroBar){nx, ny, 0.5f, 0, 1, 0, 0};
     }
     return n;
 }
@@ -749,7 +758,7 @@ static void kb_kill(uint64_t enemy, uint64_t now) {
 // is known from its first hit on, not only once it has attacked into a parry. At main+0x616f3c the part has passed the
 // handler's first checks. The actor is live here: the layout check alone (live64), no OS call.
 static void point_receive(Cpu *c) {
-    if (!g_on && !g_kb) return;
+    if (!g_on && !g_kb && !g_tp_on && !g_hp) return;
     uint64_t a = live64(c->x[19] + 0x38);
     static uint64_t calls, last_log;
     calls++;
@@ -864,7 +873,6 @@ static const float TP_MULT[] = {1.0f, 1.5f, 2.1f, 2.0f, 1.0f};
 #define TP_BEFORE_MS 2000   // a side hop or a jump this long before the attack's command belongs to it
 #define TP_AFTER_MS 300     // a hit seen this long after the command ended is still the skill's (30 looks a second)
 #define TP_LONGEST_MS 3000
-static int g_tp_on;
 static struct { char cmd[24]; uint64_t ms; } tp_hist[8];   // the commands before this one, newest first
 static int g_tp_skill;                 // the skill of the CutAfterJump that plays or last played
 static uint64_t g_tp_start, g_tp_end;  // when its command began, and ended (0: it plays)
@@ -952,7 +960,7 @@ static float tp_mult(uint64_t now, const char **what) {
 // Every pad read: hits on the known enemies (a life drop) and the drain; an enemy whose actor no longer reads, or
 // whose life is 0, is forgotten.
 void sekiro_tick(void) {
-    if (!g_on && !g_kb && !g_durbar && !g_tp_trace && !g_tp_on) return;
+    if (!g_on && !g_kb && !g_durbar && !g_tp_trace && !g_tp_on && !g_hp) return;
     uint64_t now = plat_now_ms();
     static uint64_t last;
     if (now - last < 33) return;         // 30 looks a second: a parry flag lasts a few frames, every read asks the OS
@@ -1002,6 +1010,7 @@ void sekiro_tick(void) {
         // A skill's hit: its multiple of the game's count, once for each enemy the skill reaches (tp_mult)
         const char *skill = NULL;
         float mult = life < e->life && life > 0 ? tp_mult(now, &skill) : 1.0f;
+        if (life < e->life) e->hp_ms = now;
         if (mult != 1.0f && e->tp_start == g_tp_start) mult = 1.0f;
         if (mult != 1.0f) e->tp_start = g_tp_start;
         if (e->other || !g_on) {   // its damage and posture are the game's own (all of them with the posture off)
@@ -1056,6 +1065,7 @@ void sekiro_init(void) {
     g_on = rt_knob("SEKIRO", "1") != 0, g_trace = rt_knob("SEKIRO_TRACE", "0") != 0;
     g_bar = g_on && rt_knob("SEKIRO_BAR", "1") != 0, g_scan = rt_knob("SEKIRO_POSSCAN", "0") != 0;
     g_bar_player = rt_knob("SEKIRO_BAR_PLAYER", "0") != 0;
+    g_hp = rt_knob("ENEMY_HP", "1") != 0;
     g_boss_half = rt_knob("SEKIRO_BOSS_HALF", "0") != 0;
     // The player (for actor names) and the Master Sword keep work with the posture off too.
     rt_inline_host(0x1d05930, point_player);
@@ -1073,7 +1083,7 @@ void sekiro_init(void) {
     if (g_tp_on) rt_log("tp: the skills' damage on (Ending Blow x%.1f, Helm Splitter x%.1f, Back Slice x%.1f of the hit)",
                         TP_MULT[TP_ENDING_BLOW], TP_MULT[TP_HELM_SPLITTER], TP_MULT[TP_BACK_SLICE]);
     g_durbar = rt_knob("DURABILITY_BAR", "1") != 0;   // needs only the equipment message point, set above
-    int recv = g_on || g_kb ? rt_inline_host(0x616f3c, point_receive) : 0;
+    int recv = g_on || g_kb || g_tp_on || g_hp ? rt_inline_host(0x616f3c, point_receive) : 0;
     if (g_kb && !recv) g_kb = 0, rt_log("kubikiri: the receive point is not built in; the blade does not mend");
     else if (g_kb) rt_log("kubikiri: on (%s mends by %d, %d or %d when it fells an enemy)", KB_NAME, KB_SMALL, KB_MEDIUM, KB_LARGE);
     if (!g_on) { rt_log("sekiro: off (SEKIRO=0)"); return; }

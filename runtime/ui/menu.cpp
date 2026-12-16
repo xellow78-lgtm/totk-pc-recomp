@@ -68,7 +68,7 @@ int audio_output_devices(char (*names)[AUDIO_DEVICE_NAME_MAX], int max);
 int playtime_get(uint64_t *total_s, uint64_t *session_s);   // playtime.c
 bool amiibo_check_font_rebuild(void);  // ui/amiibo_page.cpp; check and clear font rebuild request
 // sekiro.c, as host.h declares them (host.h brings cpu.h, which this file leaves out)
-typedef struct { float nx, ny, fill; int broken; } SekiroBar;
+typedef struct { float nx, ny, fill; int broken, bar, life, maxl; } SekiroBar;
 int sekiro_bars(SekiroBar *out, int max);
 int durability_bar(int *life, int *maxl);
 int shield_bar(int *life, int *maxl);
@@ -2110,6 +2110,15 @@ static void sekiro_draw(const MenuTarget *t, float scale) {
         const SekiroBar *b = &g_sek[i];
         float x = (b->nx * 0.5f + 0.5f) * (float)t->width, y = (0.5f - b->ny * 0.5f) * (float)t->height;
         float f = b->fill < 0 ? 0 : b->fill > 1 ? 1 : b->fill;
+        if (b->maxl > 0) {   // its life in numbers, above where the bar is (enemy_hp)
+            char txt[32];
+            snprintf(txt, sizeof txt, "%d / %d", b->life, b->maxl);
+            ImVec2 sz = ImGui::CalcTextSize(txt);
+            ImVec2 p(x - sz.x * 0.5f, y - hh - edge * 3 - sz.y);
+            dl->AddText(ImVec2(p.x + scale, p.y + scale), IM_COL32(0, 0, 0, 210), txt);
+            dl->AddText(p, IM_COL32(255, 255, 255, 240), txt);
+        }
+        if (!b->bar) continue;
         dl->AddRectFilled(ImVec2(x - hw - edge, y - hh - edge), ImVec2(x + hw + edge, y + hh + edge), IM_COL32(20, 14, 10, 190));
         ImU32 col = b->broken ? IM_COL32(230, 40, 25, 255)
                     : f < 0.5f  ? IM_COL32(240, 200, 70, 240)
