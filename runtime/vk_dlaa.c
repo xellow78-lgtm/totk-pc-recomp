@@ -1679,7 +1679,7 @@ engine_done:
     // own, which goes on in the picture's place. Not on a frame without vectors (no camera, or no last frame).
     VkImage pic = e->out;
     VkImageView pic_view = e->out_view;
-    if (have_mv) vk_mblur_apply(ex, &pic, &pic_view, ow, oh, e->mv_view, zv, w, h, D.inv_w);
+    if (have_mv) vk_mblur_apply(ex, &pic, &pic_view, ow, oh, e->mv_view, zv, w, h, D.inv_w, dst != t);
     if (mvdebug || (maskdebug && mk)) b.srcOffsets[1] = (VkOffset3D){(int32_t)w, (int32_t)h, 1};
     vkCmdBlitImage(cb, mvdebug ? e->mv : maskdebug && mk ? mk->mask : pic, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &b,
                    VK_FILTER_NEAREST);
