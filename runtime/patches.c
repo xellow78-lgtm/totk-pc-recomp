@@ -37,6 +37,23 @@
 uint8_t rt_patch_on[RT_PATCH_COUNT > 0 ? RT_PATCH_COUNT : 1];   // read by the generated C at every patched site
 uint8_t rt_patch_pick[RT_PATCH_PICK_COUNT > 0 ? RT_PATCH_PICK_COUNT : 1];   // read at every contested site
 
+// The inline points (recomp/patches.py `inline`): the generated C calls rt_inline_hook(c, n) before the instruction at
+// rt_inline_points[n] while rt_inline_on[n] is set; runtime/inline.c sets it when a feature of the port hooks there.
+#ifndef RT_INLINE_COUNT
+#define RT_INLINE_COUNT 0
+#endif
+uint8_t rt_inline_on[RT_INLINE_COUNT > 0 ? RT_INLINE_COUNT : 1];
+const int rt_inline_count = RT_INLINE_COUNT;
+const RtInlinePoint rt_inline_points[RT_INLINE_COUNT > 0 ? RT_INLINE_COUNT : 1] = {
+#if RT_INLINE_COUNT
+#define X(i, m, o) {m, o},
+    RT_INLINES(X)
+#undef X
+#else
+    {0},
+#endif
+};
+
 #if RT_PATCH_COUNT
 static const struct { const char *name, *env; int on; } sets[] = {
 #define X(i, n, e, d) {#n, e, d},

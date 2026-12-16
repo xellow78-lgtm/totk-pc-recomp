@@ -232,6 +232,39 @@ class LiftCache(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('is no function start', r.stderr)
 
+    def test_inline_points_are_in_the_key(self):
+        """An `inline` line (recomp/patches.py; the personal build's runtime/inline.c) lifts only the chunk that holds
+        its instruction, which then calls rt_inline_hook before it behind rt_inline_on; a second point takes the next
+        index and leaves the first one's chunk alone; without the line the chunk is what it was."""
+        plain = patch_file(MOV_W8_200)
+        self.gen(plain)
+        before = self.chunk(1).read_bytes()
+        one = plain + f'inline main {G + 4:x} {RET:08x}\n'
+        stats = self.gen(one)
+        self.assertEqual((stats['chunks_reused'], stats['inline_points']), (2, 1))
+        text = self.chunk(1).read_text()
+        self.assertIn('if (__builtin_expect(rt_inline_on[0], 0))', text)
+        self.assertIn('rt_inline_hook(c, 0);', text)
+        self.assertIn('void rt_inline_hook(Cpu *c, int n);', text)
+        self.assertNotIn('rt_inline_', self.chunk(0).read_text() + self.chunk(2).read_text())
+        self.assert_like_fresh(one)
+        two = one + f'inline main {H + 8:x} {RET:08x}\n'
+        self.assertEqual(self.gen(two)['chunks_reused'], 2)
+        self.assertIn('rt_inline_hook(c, 1);', self.chunk(2).read_text())
+        self.assert_like_fresh(two)
+        self.assertEqual(self.gen(plain)['chunks_reused'], 1)
+        self.assertEqual(self.chunk(1).read_bytes(), before)
+        for bad, why in ((f'inline main {G + 4:x} {MOV_W8_100:08x}\n', 'the inline line expects'),
+                         (f'inline main {H:x} {MOV_W8_100:08x}\n', 'an inline point on a patch site'),
+                         (one[len(plain):] * 2, 'is an inline point twice')):
+            p = self.d / 'patches.txt'
+            p.write_text(plain + bad)
+            r = subprocess.run([sys.executable, str(ROOT / 'recomp' / 'gen.py'), '--exefs', str(self.d / 'exefs'),
+                                '--out', str(self.d / 'gen'), '--modules', 'main', '--jobs', '1', '--patches', str(p)],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(why, r.stderr)
+
     def test_changed_cache_entry_is_not_taken(self):
         """A changed result in lift_cache.json (a folded range, here) fails the entry's digest: the chunk is lifted
         and folded.txt keeps the jump table's real bytes."""

@@ -382,8 +382,10 @@ class Emitter:
 
     def __init__(self, mod, starts, patched=None, reg_locals=regs.LOCALS, callee_saved=True, spins=None,
                  v_locals=vlocals.LOCALS, v_trust=False, hooks=None, fn_enter_all=False, picks=None, origs=None,
-                 codes=None, plt_direct=False, plt=None):
+                 codes=None, plt_direct=False, plt=None, inlines=None):
         self.mod = mod
+        self.inlines = inlines or {}   # {instruction: index of rt_inline_on} (recomp/patches.py `inline`)
+        self.uses_inlines = False
         # gen.py --plt-direct: {PLT stub start: the function its JUMP_SLOT resolves to} (plt_bindings); the option
         # itself only keys the lift (generator_key)
         self.plt = plt or {}
@@ -511,6 +513,8 @@ class Emitter:
                 exits.add(i)   # through rt_dispatch, also a table's default
             elif k == 'ret' and self.mod.plugin:
                 exits.add(i)   # a plugin's caller sees the flags it leaves (recomp/flags.py)
+            if a in self.inlines:
+                hooks.add(i)   # the port's function sees the flags and may change them (recomp/patches.py `inline`)
             if a in self.patched:
                 effects.append(self.patched_effect(ins, a))
                 for words in self.replacements(a):
@@ -785,6 +789,14 @@ class Emitter:
             if a in labels:
                 emit(None, f'L_{a:x}:;')
             k = ins.kind
+            if a in self.inlines and self.copying is None:
+                # an inline point (recomp/patches.py `inline`): the port's function runs before this instruction with
+                # every register in the Cpu and may change any of them
+                n_in = self.inlines[a]
+                emit(i, f'    if (__builtin_expect(rt_inline_on[{n_in}], 0)) {{ {give(i)}{spill}rt_inline_hook(c, {n_in});'
+                        f'{reload}{take(i)} }}')
+                self.uses_inlines = True
+                self.stats['inline_points'] += 1
             if a in self.patched:
                 emit(i, patch(i, ins, a))
             elif k == 'op':
@@ -831,7 +843,9 @@ class Emitter:
             for i, line in body:
                 if i is not None:
                     texts[i] += line
+            # (an inline point reloads before its instruction's own writes, so the instruction is not clean)
             clean = {i for i, ins in enumerate(insns) if entry + 4 * i not in self.patched
+                     and entry + 4 * i not in self.inlines
                      and (ins.kind in ('bl', 'blr') or (ins.kind == 'op' and regs.RELOAD in texts[i]))}
             rp = regs.plan(texts, succ, clean, self.reg_locals, self.kept)
             if rp.regs:
@@ -860,7 +874,7 @@ class Emitter:
 def chunk_text(name, number, emitter, fns):
     """C text of one chunk. fns: [(entry, end)]."""
     body, refs = [], set()
-    emitter.uses_patches = emitter.uses_picks = emitter.uses_plt = False
+    emitter.uses_patches = emitter.uses_picks = emitter.uses_plt = emitter.uses_inlines = False
     copies = []
     for entry, end in fns:
         lines, r = emitter.function(entry, end)
@@ -881,6 +895,8 @@ def chunk_text(name, number, emitter, fns):
         protos += 'extern uint8_t rt_patch_on[];\n'
     if emitter.uses_picks:
         protos += 'extern uint8_t rt_patch_pick[];\n'
+    if emitter.uses_inlines:   # runtime/patches.c and inline.c
+        protos += 'extern uint8_t rt_inline_on[];\nvoid rt_inline_hook(Cpu *c, int n);\n'
     vdef = '#define RT_VLOCALS 1\n' if emitter.v_locals else ''   # runtime/simd.h: the V-locals accessors
     plt = '#include "pltdirect.h"\n' if emitter.uses_plt else ''   # gen.py --plt-direct, chunks with a bound stub
     return (header(f'{name} chunk {number:04d}') + vdef + '#include "cpu.h"\n#include "simd.h"\n' + plt + '\n' + protos
@@ -954,6 +970,7 @@ def _emitter(name):
                                            picks=_W['patches'].picks_for(name, base),
                                            origs=_W['patches'].origs_for(name, base),
                                            codes=_W['patches'].codes_for(name, base),
+                                           inlines=_W['patches'].inlines_for(name, base),
                                            plt=_W['plt'].get(name), **_W['opts'])
     return e
 
@@ -1098,7 +1115,7 @@ def code_copies(codes, starts):
 
 
 def chunk_key(mod_key, number, fns, patched, site_addrs, spins, spin_addrs, hook_addrs, picks=None, origs=None,
-              codes=None, plt=None):
+              codes=None, plt=None, inlines=None):
     """Key of one chunk: its module, number (in its header) and functions, and the patch sites (set index and
     replacement words, @page resolved, so the patch page is in them), the pick index and values of its contested
     sites, spin waits and hooked functions inside its address range; hook_addrs None (FN_ENTER in every function) keys
@@ -1120,6 +1137,9 @@ def chunk_key(mod_key, number, fns, patched, site_addrs, spins, spin_addrs, hook
     bound = [[a, plt[a]] for a in in_span(sorted(plt or ()), lo, hi)]
     if bound:   # gen.py --plt-direct; none: the key it had before the option
         parts.append(['plt', bound])
+    points = [[a, inlines[a]] for a in in_span(sorted(inlines or ()), lo, hi)]
+    if points:   # none: the key it had before `inline` lines
+        parts.append(['inline', points])
     return _key(*parts)
 
 
@@ -1276,6 +1296,7 @@ def main():
 
     paths, starts_abs, info, tasks = {}, {}, {}, []
     pending_keys = []   # (estimate, name, number, path, fns, chunk_key arguments), keyed once PLT bindings are known
+    inline_points = {}  # {module: {instruction: inline point index}} (recomp/patches.py `inline`), for the keys
     stubs, slots, defs = {}, {}, {}   # gen.py --plt-direct inputs per module
     for name, base, _ in mods:
         if name not in want:
@@ -1309,6 +1330,7 @@ def main():
             mkey = _key(mkey, table.plugin_inputs(name), _sha256(Path(table.plugins[name]['image']).read_bytes()))
         patched, spins, picks = table.for_module(name, base), table.spins_for(name, base), table.picks_for(name, base)
         codes = table.codes_for(name, base)
+        inlines = inline_points[name] = table.inlines_for(name, base)
         origs = table.origs_for(name, base)
         bad = sorted(origs - set(abs_starts.tolist()))
         if bad:
@@ -1349,7 +1371,8 @@ def main():
             info[name]['plt_pairs'] = [(g, plt[name][s]) for s, g in stubs[name] if s in plt[name]]
             print(f'{name}: {len(plt[name])} of {len(stubs[name])} PLT stubs bound', file=sys.stderr, flush=True)
     for est_sum, name, number, path, fns, kargs in pending_keys:
-        tasks.append((est_sum, (name, number, path, fns, chunk_key(*kargs, plt=plt.get(name)))))
+        tasks.append((est_sum, (name, number, path, fns, chunk_key(*kargs, plt=plt.get(name),
+                                                                  inlines=inline_points.get(name)))))
 
     # Largest chunks first, so the pool does not end on a long tail.
     tasks.sort(key=lambda t: -t[0])
@@ -1442,6 +1465,7 @@ def main():
                 'flag_publishing_exits': stats['flag_publishing_exits'],
                 'fcmp_bcond_direct': stats['fcmp_bcond_direct'],
                 'spin_gates': stats['spin_gates'],
+                'inline_points': stats['inline_points'],
                 'unsupported': stats['unsupported'],
                 'external_branches': stats['external_branches'],
                 'external_calls': stats['external_calls'],

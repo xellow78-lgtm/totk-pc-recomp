@@ -11,6 +11,8 @@ path may be a JSON double-quoted string to preserve spaces, `#` and escaped char
 
   hook <module> <function> [<function> ...]
 
+  inline <module> <address> <original>
+
   plugin <set> <module> <text sha256> <image>
   expect <set> <module> <offset> <old> <new>
   stub <module> <offset>
@@ -100,6 +102,13 @@ allows); the flags are published before it and taken back after it, since exlaun
 game code goes on with the flags the callback left (recomp/flags.py plan's hooks). It may stand before the site's last
 word, which is then the original instruction.
 
+An `inline` line makes the instruction at <address> (checked: <original> is the module's word there, inside
+.text, and no patch site or spin wait back-edge) call rt_inline_hook(c, n) before it while rt_inline_on[n] is set,
+with every register in the Cpu and the flags published, all read back after it (the port's function may change any
+of them); n counts the inline lines in file order. The port's own features hook the game there (runtime/inline.c
+rt_inline_host: looks.c, sekiro.c). patches.h lists them for the runtime; a table without inline lines generates the
+C it did before.
+
 A `hook` line names guest functions (module offsets of function starts; gen.py stops on any other address) whose
 entry the runtime watches: their lifted C starts with FN_ENTER (runtime/cpu.h), a load of g_fnprof and a predicted
 branch to fnprof_hit while the runtime sets it. A table with hook lines puts FN_ENTER into these functions only; a table
@@ -145,6 +154,7 @@ class Table:
         self.plugins = plugins or {}
         self.codes = {}            # {module: {offset: [(set index, new word, old word)]}}: `code` lines
         self.bases = {}            # {module: base} of the layout load() read
+        self.inlines = []          # [(module, offset, original word)] in file order: index n of rt_inline_on
 
     def plugin_inputs(self, name):
         """What the lift of module name takes from its plugin lines (for the lift cache's key), or None."""
@@ -197,6 +207,10 @@ class Table:
             return None
         return {base + o for o in self.hooks.get(name, ())}
 
+    def inlines_for(self, name, base):
+        """{absolute instruction address: inline point index} (`inline` lines)."""
+        return {base + off: n for n, (mod, off, _) in enumerate(self.inlines) if mod == name}
+
     def spins_for(self, name, base):
         """{absolute back-edge address: absolute head address}."""
         return {base + b: base + h for b, h in self.spins.get(name, {}).items()}
@@ -225,6 +239,7 @@ class Table:
 def load(path, mods):
     """Table from a patch file; mods is layout() output [(name, base, size)]."""
     sets, index, sites, spins, hooks, ordered, plugins, entries, codes = [], {}, {}, {}, {}, set(), {}, {}, {}
+    inlines = []
     bases = {n: (b, s) for n, b, s in mods}
     for no, raw in enumerate(Path(path).read_text(encoding='utf-8').splitlines(), 1):
         where = f'{path}:{no}'
@@ -306,6 +321,13 @@ def load(path, mods):
             if f[1] not in bases:
                 raise PatchError(f'{where}: module {f[1]} not in the layout')
             entries.setdefault(f[1], set()).update(int(o, 16) for o in f[2:])
+        elif f[0] == 'inline' and len(f) == 4:
+            if f[1] not in bases:
+                raise PatchError(f'{where}: module {f[1]} not in the layout')
+            key = (f[1], int(f[2], 16))
+            if any((m, o) == key for m, o, _ in inlines):
+                raise PatchError(f'{where}: {f[1]}+{key[1]:#x} is an inline point twice')
+            inlines.append((f[1], key[1], int(f[3], 16)))
         elif f[0] == 'hook' and len(f) >= 3:
             if f[1] not in bases:
                 raise PatchError(f'{where}: module {f[1]} not in the layout')
@@ -320,6 +342,7 @@ def load(path, mods):
     table = Table(sets, sites, page, spins, hooks, ordered, plugins, entries)
     table.bases = {n: b for n, (b, _) in bases.items()}
     table.codes = codes
+    table.inlines = inlines
     return table
 
 
@@ -368,6 +391,16 @@ def check(table, mod, name):
             raise PatchError(f'{name}+{off:#x}: code word outside .text')
         if mod.word(a) != want:
             raise PatchError(f'{name}+{off:#x}: module has {mod.word(a):08x}, the code line expects {want:08x}')
+    for m, off, want in table.inlines:
+        if m != name:
+            continue
+        a = mod.base + off
+        if not mod.in_text(a):
+            raise PatchError(f'{name}+{off:#x}: inline point outside .text')
+        if mod.word(a) != want:
+            raise PatchError(f'{name}+{off:#x}: module has {mod.word(a):08x}, the inline line expects {want:08x}')
+        if off in table.sites.get(name, {}) or off in table.spins.get(name, {}) or off in table.codes.get(name, {}):
+            raise PatchError(f'{name}+{off:#x}: an inline point on a patch site, code word or spin wait back-edge')
     for b, head in table.spins.get(name, {}).items():
         a = mod.base + b
         if not mod.in_text(a) or branch_target(mod.word(a), a) != mod.base + head:
@@ -478,6 +511,11 @@ def header_text(table, marker):
                   '// X(module, offset): the hook entries (seed lines) TOTK_PLUGIN_TRACE counts (runtime/plugin_init.c)',
                   '#define RT_PLUGIN_ROOTS(X) ' + ' '.join(f'X("{n}", {o:#x})' for n in names
                                                           for o in sorted(table.plugins[n]['seeds'])), '']
+    if table.inlines:   # none: the header is what it was before inline lines
+        lines += [f'#define RT_INLINE_COUNT {len(table.inlines)}',
+                  '// X(index, module, module offset): the inline points (runtime/inline.c)',
+                  '#define RT_INLINES(X) ' + ' '.join(f'X({i}, "{m}", {o:#x})' for i, (m, o, _) in
+                                                     enumerate(table.inlines)), '']
     picks = table.picks()
     if picks:   # none: the header is what it was before ordered sets
         lines += [f'#define RT_PATCH_PICK_COUNT {len(picks)}',

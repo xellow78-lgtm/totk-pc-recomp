@@ -365,6 +365,11 @@ void rt_patch_disable(int set);                            // before the guest s
 void rt_patch_switch(int set, int on);                     // at run time (live settings): each site takes the new code
                                                            // the next time it runs
 void *rt_patch_page(void);                                 // the page the patched code reads (NULL without the table)
+
+// ---- inline points (recomp/patches.py `inline`, runtime/inline.c): a function of the port run before one instruction
+// of the game's code, with every register in the Cpu
+typedef struct { const char *module; uint64_t off; } RtInlinePoint;
+int rt_inline_host(uint64_t main_off, void (*fn)(Cpu *c));   // 0: the game was built without that point (main + off)
 // Contested sites (recomp/patches.py `ordered`): a site two or more ordered sets patch runs the one that is on with the
 // lowest rank (a tie: the one later in the patch file); rt_patch_pick[] holds its place, 1 up, 0 for none.
 typedef struct {

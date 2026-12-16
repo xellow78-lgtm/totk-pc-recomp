@@ -1434,6 +1434,64 @@ site exitbtn main 2192efc 97a6ad31 946533c5  # bl 0xb3e3c0 (message lookup) -> p
 site exitbtn main 2193044 97a6acdf 94653373  # bl 0xb3e3c0 (message lookup) -> page+0xe10
 site exitbtn main 2b79e80 977f1150 943d97e4  # bl 0xb3e3c0 (message lookup) -> page+0xe10
 
+# ---- (personal build) inline points (runtime/inline.c): the port's own functions run before these instructions.
+# A point costs one untaken branch until a feature hooks it. The 0.5.1 build's whole list is kept, in its order, so
+# the features that are not back yet (looks.c, sekiro.c, autobuild_shrine.c, scabbard.c, animtrace.c) can come back
+# as C files alone, without the game code being translated again.
+# Looks (runtime/looks.c): the inline points where the armor shown on the player can differ from the armor worn. The
+# entry of the function that makes a piece of equipment in the world, and two places in the one that makes the pouch
+# screen's: after it has copied the name it was given, and after it has taken a name from the pouch instead.
+inline main 0xc48ac0 d10303ff
+inline main 0x1b7c4a4 71004f3f
+inline main 0x1b7cdc0 f9406fe8
+# And six in the function that reads each armor slot's defense, set, set bonus flag and effect data from the actor on
+# the player (main+0x4997c0): at the first five looks.c hands over the worn piece's values while a look is shown, at
+# the last (0x49ce20, after the three slots) it logs whether the game found a set bonus.
+inline main 0x49cc5c b97f1f09
+inline main 0x49cd00 34001794
+inline main 0x49cd90 34002808
+inline main 0x49cf78 2a0003f5
+inline main 0x49cde8 949c6b7a
+inline main 0x49ce20 37001233
+# Sekiro posture (runtime/sekiro.c): the player's parry-request check (x0 the player).
+inline main 0x1d05930 f9411408
+# Sekiro posture: the attacker's verb from the guard reaction table (w8 the verb, w25 the guard result).
+inline main 0x618918 b81e03a8
+# Sekiro posture: an actor's handler of what it receives (a hit, a parry result), x19 its part with the actor at +0x38.
+inline main 0x616f3c 9100e276
+# Master Sword keep (runtime/sekiro.c): the player's equipment handler's message jump table (w8 the message, x19 the
+# handler, [x19+0x3d0] the slot).
+inline main 0xe26228 52b142e9
+# Autobuild in shrines (runtime/autobuild_shrine.c): the branches on "is the player in a shrine" (w0) in the player's
+# special power check, the ability menu and the HUD icon.
+inline main 0x1d01600 360000c0
+inline main 0x2181604 360002e0
+inline main 0x7113d8 370000e0
+# A greatsword's scabbard follows the greatsword (runtime/scabbard.c): the branch after a main-weapon piece is asked
+# for its weapon component, and the scabbard's read of the bone name it hangs on.
+inline main 0xb588e8 b40003e0
+inline main 0x601ad0 f9400017
+# Diagnostic (runtime/animtrace.c, anim_trace = 1): the entry of the helper the player's equipment code uses to ask one
+# of Link's animation slots for a command.
+inline main 0x23ec64c a9bb7bfd
+# Master Cycle Zero (runtime/mastercycle.c): the frame step's entry, once a frame on the game's main thread: the
+# summoned bike is taken from its spawn request, held upright and driven while Link sits on it.
+inline main 0x2daa20 d10103ff
+# Master Cycle Zero (runtime/mastercycle.c, npad_step): where the game's controller read arrives after any of its
+# GetNpadStates calls, the states just read in x22: while Link rides, the bike's own controls are taken out of them.
+inline main 0x47afac 7100271f
+# Master Cycle Zero (runtime/mastercycle.c, fight_mount; a trial, master_cycle_fight = 1): the entry of the game's
+# test of a seat type for a mount Link fights from (w0 the type): while he rides the bike its steering-stick seat is
+# answered as a horse's, so he can draw his bow and swing.
+inline main 0x1cfd130 7100341f
+# Master Cycle Zero (runtime/mastercycle.c, ground_q1 to ground_q4; a survey): the four places where the game's
+# reaction-field code writes the material of the ground it found under a body to the effect property "material"
+# (in w9 at the first two, in w24 at the last two). The bike code counts the values to learn the ground's kinds.
+inline main 0x1b8fd30 b9000109
+inline main 0x1b908ec b9000109
+inline main 0x1b92f04 b9000118
+inline main 0x1b9312c b8297918
+
 # (personal build, 0.5.3) These host functions sat at page+0xe00 to +0xe50 in the 0.5.1 build; 0.5.3 gave +0xe10 to
 # +0xe30 to its Exit to Desktop button (above), so they moved to page+0xc00 to +0xc50, and the animation walk's to +0xc60.
 # The port's settings in the game's options screen (runtime/game_menu.c): the options list's count adds the port's
