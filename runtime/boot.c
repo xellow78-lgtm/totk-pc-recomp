@@ -387,6 +387,7 @@ void rt_boot(void) {
     ldr_load(rt_config()->exefs);
     rt_patches_init();
     looks_init();          // looks.c: its inline points, before the game runs
+    sekiro_init();         // sekiro.c: the same
     mods_exefs_switch();   // after the patch sets' settings: an enabled mod's ExeFS patches on
     frame_step_init();
     gameplay_tweaks_init();

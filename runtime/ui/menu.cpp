@@ -67,6 +67,11 @@ enum { AUDIO_DEVICE_NAME_MAX = 256 };
 int audio_output_devices(char (*names)[AUDIO_DEVICE_NAME_MAX], int max);
 int playtime_get(uint64_t *total_s, uint64_t *session_s);   // playtime.c
 bool amiibo_check_font_rebuild(void);  // ui/amiibo_page.cpp; check and clear font rebuild request
+// sekiro.c, as host.h declares them (host.h brings cpu.h, which this file leaves out)
+typedef struct { float nx, ny, fill; int broken; } SekiroBar;
+int sekiro_bars(SekiroBar *out, int max);
+int durability_bar(int *life, int *maxl);
+int shield_bar(int *life, int *maxl);
 }
 
 // Roboto Medium (Apache-2.0, ui/fonts/LICENSE-Roboto.txt) with Latin, Vietnamese and Cyrillic glyphs.
@@ -2091,6 +2096,65 @@ static void toast_draw(const MenuTarget *t, float scale) {
     dl->AddText(font, size, ImVec2(p.x + pad, p.y + pad), IM_COL32(255, 255, 255, (int)(240 * a)), text);
 }
 
+// The Sekiro posture bars (sekiro.c, sekiro_bars) over the enemies' heads: a dark track, a fill that grows from the
+// middle out to both ends, yellow turning orange and red as it fills, and red over the whole width for a moment when the
+// posture breaks. Drawn under the menu when it is open, like the performance overlay.
+#define SEK_BARS 16
+static SekiroBar g_sek[SEK_BARS];
+static int g_sek_n;
+static void sekiro_draw(const MenuTarget *t, float scale) {
+    if (!g_sek_n) return;
+    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
+    float hw = 70 * scale, hh = 3.5f * scale, edge = 1.5f * scale;
+    for (int i = 0; i < g_sek_n; i++) {
+        const SekiroBar *b = &g_sek[i];
+        float x = (b->nx * 0.5f + 0.5f) * (float)t->width, y = (0.5f - b->ny * 0.5f) * (float)t->height;
+        float f = b->fill < 0 ? 0 : b->fill > 1 ? 1 : b->fill;
+        dl->AddRectFilled(ImVec2(x - hw - edge, y - hh - edge), ImVec2(x + hw + edge, y + hh + edge), IM_COL32(20, 14, 10, 190));
+        ImU32 col = b->broken ? IM_COL32(230, 40, 25, 255)
+                    : f < 0.5f  ? IM_COL32(240, 200, 70, 240)
+                    : f < 0.8f  ? IM_COL32(245, 140, 40, 245)
+                                : IM_COL32(240, 70, 30, 250);
+        if (f > 0) dl->AddRectFilled(ImVec2(x - hw * f, y - hh), ImVec2(x + hw * f, y + hh), col);
+        dl->AddRectFilled(ImVec2(x - edge * 0.6f, y - hh - edge * 2), ImVec2(x + edge * 0.6f, y + hh + edge * 2),
+                          IM_COL32(250, 225, 150, 230));   // the middle mark
+    }
+}
+
+// The durability of what Link carries (sekiro.c, durability_bar and shield_bar): short bars low on the left of the
+// screen, above the game's own weapon corner, each with its numbers beside it; the weapon's below and the shield's,
+// with a blue frame, above it. Green, then yellow under half and red under a fifth, where the game starts its own
+// "badly damaged" warning. Drawn under the menu when it is open, like the posture bars.
+static int g_dur_n, g_dur[2][2];   // this frame's bars: life and full length; [0] the weapon, [1] the shield
+static bool g_dur_has[2];
+static void durability_read(void) {
+    g_dur_has[0] = durability_bar(&g_dur[0][0], &g_dur[0][1]) && g_dur[0][1] > 0;
+    g_dur_has[1] = shield_bar(&g_dur[1][0], &g_dur[1][1]) && g_dur[1][1] > 0;
+    g_dur_n = g_dur_has[0] + g_dur_has[1];
+}
+static void durability_draw(const MenuTarget *t, float scale) {
+    if (!g_dur_n) return;
+    ImDrawList *dl = g_open.load(std::memory_order_relaxed) ? ImGui::GetBackgroundDrawList() : ImGui::GetForegroundDrawList();
+    float w = 150 * scale, h = 7 * scale, edge = 1.5f * scale, step = h + 14 * scale;
+    float x = 0.045f * (float)t->width, y = 0.80f * (float)t->height;
+    for (int k = 0; k < 2; k++) {
+        if (!g_dur_has[k]) continue;
+        int life = g_dur[k][0], maxl = g_dur[k][1];
+        float f = (float)life / (float)maxl;
+        f = f < 0 ? 0 : f > 1 ? 1 : f;
+        dl->AddRectFilled(ImVec2(x - edge, y - edge), ImVec2(x + w + edge, y + h + edge),
+                          k ? IM_COL32(20, 40, 70, 210) : IM_COL32(20, 14, 10, 190));
+        ImU32 col = f < 0.2f ? IM_COL32(230, 60, 40, 245) : f < 0.5f ? IM_COL32(240, 200, 70, 240) : IM_COL32(120, 210, 110, 240);
+        if (f > 0) dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w * f, y + h), col);
+        char txt[32];
+        snprintf(txt, sizeof txt, "%d / %d", life, maxl);
+        ImVec2 p(x + w + 8 * scale, y + h * 0.5f - ImGui::GetFontSize() * 0.5f);
+        dl->AddText(ImVec2(p.x + scale, p.y + scale), IM_COL32(0, 0, 0, 200), txt);
+        dl->AddText(p, IM_COL32(255, 255, 255, 240), txt);
+        y -= step;   // the next one above
+    }
+}
+
 // Only the first check can raise a notification. Read the free pointer without taking focus from the game.
 static float notice_left;
 static void update_notice(const MenuTarget *t, float scale, const char *version) {
@@ -2138,6 +2202,8 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         if (u.phase == updates::Failed) g_installing.store(false);
         if (u.phase == updates::Ready && !fs_save_busy()) gfx_window_request_close();
     }
+    g_sek_n = sekiro_bars(g_sek, SEK_BARS);
+    durability_read();
     if (!open) {
         // closed: the last change goes to totk.ini now, and the folders it needs start being made
         if (g_save_pending) g_save_pending = opt_save_tick(1) | folders_tick(true);
@@ -2147,7 +2213,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = 0;
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !toast_live() && notice_left <= 0) {
+        } else if (!g_perf_mode && !toast_live() && notice_left <= 0 && !g_sek_n && !g_dur_n) {
             return 0;
         }
     }
@@ -2206,6 +2272,8 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     perf_draw(t, scale);
     if (notice_left > 0) update_notice(t, scale, u.version);
     toast_draw(t, scale);
+    sekiro_draw(t, scale);
+    durability_draw(t, scale);
     ImGui::Render();
     if (open) g_save_pending = opt_save_tick(0) | folders_wait;
     g_cost_ns += plat_now_ns() - t0;

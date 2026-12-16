@@ -403,6 +403,9 @@ static void log_screen(const Focus *f, const char *nm, int n, float lw, float lh
 }
 
 // Once per pad read on the game thread: the pointer's hover and clicks, as pad buttons (A, B) for this read
+static int g_game_menu;   // a screen of the game has the focus (menu_cursor_poll)
+int menu_cursor_game_menu(void) { return __atomic_load_n(&g_game_menu, __ATOMIC_RELAXED); }
+
 void menu_cursor_poll(uint64_t *buttons) {
     static int inited, pending_a, held_l, held_r, anchored;
     static uint64_t pending_node, pending_until, hold_until, hold_bit, menu_seen;
@@ -426,6 +429,16 @@ void menu_cursor_poll(uint64_t *buttons) {
             pouch = !strcmp(ln, "Pouch_00");
         }
         looks_pouch(pouch, held);
+    }
+    // Whether a screen of the game has the focus, for the port's own displays that belong to play alone (sekiro.c:
+    // the durability bars): read every 100 ms, as the open screens are below.
+    if (RT_V143) {
+        static uint64_t focus_at;
+        uint64_t t = plat_now_ms();
+        if (!focus_at || t - focus_at >= 100) {
+            focus_at = t;
+            __atomic_store_n(&g_game_menu, focus_now().screen != 0, __ATOMIC_RELAXED);
+        }
     }
     // The map zoom of the gameplay tweaks (gameplay_tweaks.c map_zoom_allowed) acts only on the map found here, so with
     // the menu cursor off and that zoom on, the map is still looked for, as the dialogue is for dialogue_click; the

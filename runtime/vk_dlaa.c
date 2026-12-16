@@ -1144,11 +1144,18 @@ static void note_camera(const VkExec *ex) {
         }
         D.cam_addr = b->addr;
         D.cam_dr[0] = ex->depth_range[0], D.cam_dr[1] = ex->depth_range[1];
+        sekiro_camera(b->addr, z->width, 1);   // sekiro.c: the posture bars are placed with the scene's camera
     }
 }
 
 void vk_dlaa_draw(VkExec *ex) {
-    if (!track() || ended_at(ex)) return;
+    if (!track()) {   // no scene is followed: sekiro.c takes the camera of the widest depth target for its bars
+        const p_bind_buf *b = &ex->ubo[0][1];
+        if (b->size == CAM_BLOCK && b->addr && ex->depth.image && ex->depth.format == VK_FORMAT_D32_SFLOAT)
+            sekiro_camera(b->addr, ex->depth.width, 0);
+        return;
+    }
+    if (ended_at(ex)) return;
     static int survey = -1;   // TOTK_DLAA_SURVEY=1 (test): what is drawn into the armed light target
     if (survey < 0) survey = rt_knob("DLAA_SURVEY", "0");
     static uint64_t dfn[16];   // scene draws writing depth, by depth test (reversed depth: GREATER/GEQUAL)

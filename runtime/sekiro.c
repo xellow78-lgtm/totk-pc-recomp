@@ -1,0 +1,901 @@
+// Sekiro posture (TotK 1.4.3): deflects and hits fill an enemy's posture, a full posture breaks it.
+//
+// Deflects. Every parry goes through the guard reaction lookup (point_attacker_verb, main+0x618918), which also gives
+// the attacker. Two earlier sources were dropped: the AI query QueryIsOnHitFlagGuardJust was never asked by a Lynel,
+// and the enemy's own hit list flag doubled deflects that lookup had counted.
+// Hits. An enemy's life is [[life+0x1830]+8] and its maximum [[life+0x1838]+8] - [[life+0x1848]+8], with life the
+// part at +0x2f8 of the actor's +0x228 table (the AI query QueryActorLife, main+0x25c0da4). A drop is a hit.
+//
+// Posture: a deflect adds a share of the bar set by the enemy's class and tier (DEFLECTS), a hit a fifth of that.
+// After IDLE_MS without either it drains by REGEN a second. A first trial on a Lynel never got past 46: the record was
+// dropped 10 s after the last parry and the drain, then 15 a second after 2.5 s, emptied it between attacks. A record
+// now lives as long as its actor reads, and the drain waits a minute.
+//
+// Break. The deflect that fills the posture leaves a small or medium enemy at 1 life, so the Ending Blow (or any hit)
+// kills it, and takes CUT of a large enemy's or a boss's maximum life; the attacker's verb from the guard reaction table is
+// swapped for the stagger its species handles (point_attacker_verb). For 6 s after a break hits do OPEN of their
+// damage; otherwise an enemy takes GUARDED of it (sekiro_tick).
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "cfg.h"
+#include "host.h"
+#include "input.h"
+#include "platform/platform.h"
+
+#define MAXP 100.0
+#define REGEN 6.0        // per second, after IDLE_MS
+#define IDLE_MS 60000    // a minute without a deflect or a hit
+#define BIG_LIFE 1000    // with no name: maximum life from which an enemy counts as large
+#define GUARDED 0.5       // the share of a hit's damage an enemy takes while its posture holds
+#define OPEN 1.3          // and while it is staggered after a break
+#define STAGGER_MS 6000   // how long a break leaves the enemy staggered
+#define NACT 64          // the receive point tracks every actor with a life that gets hit, 20 and more in a camp
+
+// Classes and tiers. An enemy's class comes from its actor name (species, below) and its tier from the name's tier word
+// (Junior red, Middle blue, Senior black or white, Dark silver; Gold the golden tier and Gold_R the tyrant tier of the
+// Challenge Mode mod); an enemy with no tier word (Depths of the Kingdom's Enemy_TAE*) gets its tier from its maximum
+// life against TIER_LIFE of its class. Deflects to break a posture, by class and tier 1-6: DEFLECTS. A hit adds a fifth
+// of a deflect. A break leaves a small or medium enemy at 1 life (the Ending Blow kills it) and takes CUT of a large
+// one's or a boss's maximum (Ganondorf: a sixth less than a Lynel's share, his fight has phases). The bar sits HEAD metres above the feet.
+enum { C_SMALL, C_MEDIUM, C_LARGE, C_BOSS, C_N };
+static const char *const class_name[C_N] = {"small", "medium", "large", "boss"};
+static const uint8_t DEFLECTS[C_N][6] = {{2, 2, 3, 3, 4, 5}, {3, 3, 4, 4, 5, 6}, {3, 4, 5, 6, 7, 8}, {4, 5, 6, 7, 8, 9}};
+// Set from the base tiers' maximum life (a red Lynel 2000, blue 3000, white 4000, silver 5000; a red Bokoblin 25, blue
+// 72, black 240), so that a Depths of the Kingdom enemy lands on the tier its life matches.
+static const int TIER_LIFE[C_N][5] = {{50, 150, 400, 1000, 2500},
+                                      {150, 500, 800, 2000, 4000},
+                                      {2500, 3500, 4500, 6500, 12000},
+                                      {800, 1500, 3000, 6000, 9000}};
+static const double CUT[C_N] = {0, 0, 0.35, 0.15};
+static const float HEAD[C_N] = {2.0f, 3.0f, 3.6f, 2.6f};
+
+// The stagger a break gives, instead of the guard reaction table's verb for the parry. Only species whose AI handles
+// the verb get one (the AI modules of each Pack/Actor/Enemy_*.pack, and BSA/InterruptSeqParam/EnemyBase for the
+// humanoids, which run EnemyCommon.interruptseq with an InterruptSmashSetting): a Lynel has no InterruptSmash module and
+// a smash only threw its body through walls; its interruptweakpointhit module plays StunStart, StunLoop and StunEnd.
+// The others keep the table's verb: the break still cuts their life.
+#define V_NONE 0
+#define V_SMASH 154
+#define V_WEAKPOINT 156
+#define V_DOWN 188
+// Longer prefixes first: the first match wins. Only species a player fights by parrying are listed (weapon users,
+// Lynels, constructs, Phantom Ganon, Ganondorf); every other actor is left to the game (no posture, its damage as is):
+// a Hinox, Talus, Frox, Molduga or Gleeok cannot be worn down by deflects, and halving their damage would only make
+// them longer to kill, and Gloom Hands grab through a guard.
+// deflects: a fixed number to break, for the bosses (the player's numbers: 15 for Ganondorf, 20 as the Demon King).
+static const struct { const char *prefix; uint8_t cls; uint8_t verb; uint8_t deflects; } species[] = {
+    {"Enemy_Ganondorf_Miasma", C_BOSS, V_NONE, 20}, {"Enemy_Ganondorf", C_BOSS, V_NONE, 15},
+    {"Enemy_PhantomGanon", C_MEDIUM, V_NONE},
+    {"Enemy_Bokoblin_Boss", C_MEDIUM, V_SMASH}, {"Enemy_Bokoblin_Bone", C_SMALL, V_NONE},
+    {"Enemy_Bokoblin", C_SMALL, V_SMASH},       {"Enemy_Moriblin_Bone", C_MEDIUM, V_NONE},
+    {"Enemy_Moriblin", C_MEDIUM, V_SMASH},      {"Enemy_Lizalfos_Bone", C_SMALL, V_NONE},
+    {"Enemy_Lizalfos", C_SMALL, V_SMASH},       {"Enemy_Horablin_Bone", C_MEDIUM, V_NONE},
+    {"Enemy_Horablin", C_MEDIUM, V_SMASH},      {"Enemy_Lynel_Bone", C_LARGE, V_NONE},
+    {"Enemy_Lynel", C_LARGE, V_WEAKPOINT},      {"Enemy_Zonau_Robot", C_SMALL, V_SMASH},
+    {"Enemy_Zonau_Golem", C_LARGE, V_NONE},     {"Enemy_Assassin", C_MEDIUM, V_NONE},
+};
+// Depths of the Kingdom: Enemy_TAE<number><letter>. The letter names the species of the themed sets 12-15 and 24-31
+// (A Bokoblin, B Moblin, C Lynel, D Boss Bokoblin, E Horriblin, F Lizalfos, H Hinox); the others by number (the mod's
+// compendium names, Mals ActorMsg/PictureBook). Returns 0 for the ones a player does not parry (Hinoxes, Armos Titans,
+// Frox, Talus, Gleeoks, the Flux Construct, Wizzrobes, Kargaroks, Octoroks). Their AI is the mod's own, so only
+// species whose base AI is known get a stagger verb.
+static int tae_class(const char *n, uint8_t *cls, uint8_t *verb) {
+    int num = 0, k = 0;
+    while (n[k] >= '0' && n[k] <= '9') num = num * 10 + (n[k++] - '0');
+    if (!k) return 0;
+    char l = (num >= 12 && num <= 15) || (num >= 24 && num <= 31) ? n[k] : 0;   // Ruby Frox is 23F: no species letter
+    *verb = V_NONE;
+    switch (l) {
+    case 'A': case 'F': *cls = C_SMALL, *verb = V_SMASH; return 1;
+    case 'B': case 'D': case 'E': *cls = C_MEDIUM, *verb = V_SMASH; return 1;
+    case 'C': *cls = C_LARGE, *verb = V_WEAKPOINT; return 1;
+    case 0: break;
+    default: return 0;                                                       // H: Spirit Hinox
+    }
+    switch (num) {
+    case 0: if (n[k] == '_') return 0; *cls = C_MEDIUM; return 1;            // Hero's Shade (TAE00_*: Wizzrobes)
+    case 3: case 6: *cls = C_MEDIUM; return 1;                               // Stal Boss Bokoblin, Stal Horriblin
+    case 8: case 10: case 17: *cls = C_SMALL, *verb = V_SMASH; return 1;     // Abyssal Bokoblin, Lizalfos; Soldier
+    case 9: *cls = C_MEDIUM, *verb = V_SMASH; return 1;                      // Abyssal Moblin
+    case 11: case 16: *cls = C_LARGE, *verb = V_WEAKPOINT; return 1;         // Abyssal, Royal and Tainted Lynels
+    case 4: case 18: *cls = C_LARGE; return 1;                               // Stal Lynel, Infamous Captain Construct
+    default: return 0;
+    }
+}
+
+typedef struct {
+    uint64_t actor;
+    double posture;
+    int life, maxlife, place_logged;
+    uint8_t cls, tier, verb, named, reclassed, other, fixed;   // fixed: deflects to break set by the species   // other: named, but not Enemy_* (an ore, a crate, a horse)   // named: the class came from the name (else from the life, until the name reads)
+    uint64_t last_ms, deflect_ms, seen_ms, broken_ms;
+} Enemy;
+
+static int g_on, g_trace, g_boss_half;
+static PlatMutex lock = PLAT_MUTEX_INIT;
+static Enemy en[NACT];
+
+// Reads. Asking the OS whether a page is there (VirtualQuery, plat_mem_readable) waits behind the port's own memory
+// work: a few such calls a frame halved the frame rate in play. Pointers of live objects (the player, the parts of an
+// actor whose first read succeeded) are read after the layout check alone (mem_guest_readable, no system call). A
+// pointer that may be stale (an enemy not seen for a while, a word of a hit entry that may not be an actor at all) is
+// read first with plat_mem_read, which copies or fails instead of faulting on a page the game gave back.
+static int ok(uint64_t a, uint64_t n) { return a && !(a & 3) && mem_guest_readable(a, n); }
+static int safe64(uint64_t a, uint64_t *v) { return a && !(a & 7) && mem_guest_readable(a, 8) && plat_mem_read(a, v, 8); }
+static uint64_t rd64(uint64_t a) { return ok(a, 8) ? LD64(a) : 0; }
+// The AI node and its actor are live while the game runs the query: the layout check is enough there, and it costs no
+// OS call on the game thread.
+static uint64_t live64(uint64_t a) { return a && !(a & 7) && mem_guest_readable(a, 8) ? LD64(a) : 0; }
+static int rd32(uint64_t a, int *v) { if (!ok(a, 4)) return 0; *v = (int)LD32(a); return 1; }
+
+static uint64_t part(uint64_t actor, uint32_t off) { uint64_t t = rd64(actor + 0x228); return t ? rd64(t + off) : 0; }
+
+static int life_of(uint64_t actor, int *life, int *maxl) {
+    uint64_t lc = part(actor, 0x2f8), a = lc ? rd64(lc + 0x1830) : 0, b = lc ? rd64(lc + 0x1838) : 0;
+    uint64_t c = lc ? rd64(lc + 0x1848) : 0;
+    int m0 = 0, m1 = 0;
+    if (!a || !rd32(a + 8, life)) return 0;
+    if (b) rd32(b + 8, &m0);
+    if (c) rd32(c + 8, &m1);
+    *maxl = m0 - m1 > 0 ? m0 - m1 : m0;
+    return *maxl > 0;
+}
+
+static void set_life(uint64_t actor, int v) {
+    uint64_t lc = part(actor, 0x2f8), a = lc ? rd64(lc + 0x1830) : 0;
+    if (a && ok(a + 8, 4)) *(volatile uint32_t *)(uintptr_t)(a + 8) = (uint32_t)v;
+}
+
+// The actor's name. Where it is is learned from the player, whose name is "Player" (learn_name, from sekiro_tick): the
+// word at +g_name_word of the actor is the C string itself (g_name_off < 0) or points at an object holding it at
+// +g_name_off (a sead::SafeString keeps its text after its vtable).
+static int g_name_word = -1, g_name_off = -1;
+// Until the player is seen, names are read at +0x18: looks.c finds an armor actor's name there (a C string), and every
+// actor shares that base. The player hook at main+0x1d05930 did not fire in play (no "sekiro: player" line in a whole
+// session), so the search through the player's words never ran and no name was ever read.
+#define NAME_WORD_DEFAULT 0x18
+static int cstr_is(uint64_t p, const char *want) {
+    size_t n = strlen(want) + 1;
+    return p && mem_guest_readable(p, n) && !memcmp((const void *)(uintptr_t)p, want, n);
+}
+static void learn_name(uint64_t player) {
+    for (int w = 0; w < 0x800; w += 8) {
+        uint64_t p;
+        if (!safe64(player + (uint64_t)w, &p) || !p) continue;
+        if (cstr_is(p, "Player")) { g_name_word = w, g_name_off = -1; break; }
+        if (p & 7 || !mem_guest_readable(p, 0x20)) continue;
+        for (int o = 0; o < 0x20; o += 8) {
+            uint64_t q;
+            if (safe64(p + (uint64_t)o, &q) && cstr_is(q, "Player")) { g_name_word = w, g_name_off = o; break; }
+        }
+        if (g_name_word >= 0) break;
+    }
+    if (g_name_word < 0) rt_log("sekiro: the player's name was not found; classes and tiers come from life alone");
+    else if (g_name_off < 0) rt_log("sekiro: an actor's name is at +%#x", g_name_word);
+    else rt_log("sekiro: an actor's name is at [+%#x] +%#x", g_name_word, g_name_off);
+}
+static int name_of(uint64_t actor, char *buf, int n) {
+    if (g_name_word < 0) return 0;
+    uint64_t p;
+    if (!safe64(actor + (uint64_t)g_name_word, &p) || !p) return 0;
+    if (g_name_off >= 0 && !safe64(p + (uint64_t)g_name_off, &p)) return 0;
+    if (!p || !mem_guest_readable(p, (uint64_t)n)) return 0;
+    const char *s = (const char *)(uintptr_t)p;
+    int i = 0;
+    for (; i < n - 1 && s[i]; i++) {
+        if (s[i] < 0x20 || s[i] > 0x7e) return 0;
+        buf[i] = s[i];
+    }
+    buf[i] = 0;
+    return i > 0;
+}
+
+// The class, tier and stagger verb of e, from its name if it reads, else from its maximum life.
+static void classify(Enemy *e) {
+    char nm[64];
+    e->other = 0, e->fixed = 0;
+    uint8_t cls = e->maxlife >= BIG_LIFE ? C_LARGE : C_SMALL, verb = cls == C_LARGE ? V_WEAKPOINT : V_SMASH, tier = 0;
+    int named = name_of(e->actor, nm, sizeof nm);
+    if (named && !strncmp(nm, "Enemy_TAE", 9)) e->other = !tae_class(nm + 9, &cls, &verb);
+    else if (named) {
+        unsigned i = 0;
+        for (; i < sizeof species / sizeof species[0]; i++)
+            if (!strncmp(nm, species[i].prefix, strlen(species[i].prefix))) break;
+        if (i < sizeof species / sizeof species[0]) cls = species[i].cls, verb = species[i].verb, e->fixed = species[i].deflects;
+        else cls = C_SMALL, verb = V_NONE, e->other = 1;   // not a species fought by parrying: left to the game
+        tier = strstr(nm, "_Gold_R") ? 6 : strstr(nm, "_Gold") ? 5 : strstr(nm, "_Dark") ? 4 : strstr(nm, "_Senior") ? 3
+               : strstr(nm, "_Middle") ? 2 : strstr(nm, "_Junior") ? 1 : 0;
+    }
+    if (!tier) {
+        tier = 1;
+        while (tier < 6 && e->maxlife >= TIER_LIFE[cls][tier - 1]) tier++;
+    }
+    e->cls = cls, e->tier = tier, e->verb = verb, e->named = (uint8_t)named;
+    // Test aid (SEKIRO_BOSS_HALF=1): a boss with a fixed deflect count starts a little above half its life, so the
+    // game's own 50% phase change comes after a hit or two instead of a whole first phase.
+    if (g_boss_half && e->fixed && e->maxlife > 0 && e->life > e->maxlife / 2 + 200) {
+        int to = e->maxlife / 2 + 200;
+        set_life(e->actor, to);
+        rt_log("sekiro: test: %s starts at %d of %d life (SEKIRO_BOSS_HALF)", named ? nm : "(no name)", to, e->maxlife);
+        e->life = to;
+    }
+    if (named && e->other && g_trace) rt_log("sekiro: %s is left to the game", nm);
+    if (!e->other && (g_trace || named))
+        rt_log("sekiro: enemy %#llx %s: %s, tier %d, %d deflects, life %d", (unsigned long long)e->actor,
+               named ? nm : "(no name)", class_name[cls], tier, e->fixed ? e->fixed : DEFLECTS[cls][tier - 1], e->maxlife);
+}
+
+static Enemy *find(uint64_t actor, int add) {
+    Enemy *free_e = NULL, *oldest = &en[0];
+    for (int i = 0; i < NACT; i++) {
+        if (en[i].actor == actor) return &en[i];
+        if (!en[i].actor && !free_e) free_e = &en[i];
+        if (en[i].last_ms < oldest->last_ms) oldest = &en[i];   // the one longest without a deflect or a hit
+    }
+    if (!add) return NULL;
+    Enemy *e = free_e ? free_e : oldest;
+    memset(e, 0, sizeof *e);
+    e->actor = actor;
+    if (!life_of(actor, &e->life, &e->maxlife)) e->life = e->maxlife = 0;
+    e->last_ms = e->seen_ms = plat_now_ms();
+    classify(e);
+    return e;
+}
+
+static int big(const Enemy *e) { return e->cls >= C_LARGE; }
+static double per_deflect(const Enemy *e) { return MAXP / (e->fixed ? e->fixed : DEFLECTS[e->cls][e->tier ? e->tier - 1 : 0]); }
+
+// A boss's half-life mark is the game's to reach. Bosses run a 50% event (BossCommon.StartEventOnConditionsMet:
+// OnLife50Percent with ExecuteLifeReserveInvincibility, which holds the life at the mark while the phase change plays).
+// A life written from here skips that hold: in a Challenge Mode Ganondorf fight a break cut his life from 7420 to 5770
+// of 11000 and a staggered hit's extra damage wrote 5461, under the mark, and the game crashed soon after his second
+// phase began (the crash was in the game's own code; the link is not proven). So for a boss a write from here never
+// takes the life across the mark: going down it stops one above it (the game's own next hit crosses it), and once the
+// game is at or under it a give-back never lifts it over again.
+static int boss_mark(const Enemy *e, int maxl, int game_life, int to) {
+    if (e->cls != C_BOSS && !e->fixed) return to;
+    int half = maxl / 2;
+    if (game_life > half && to <= half) return half + 1;
+    if (game_life <= half && to > half) return game_life;
+    return to;
+}
+
+static int deflect(Enemy *e, uint64_t now) {
+    double add = per_deflect(e);
+    e->deflect_ms = e->last_ms = now;
+    if (e->posture + add >= MAXP - 0.01) {
+        int life, maxl;
+        e->posture = 0;
+        e->broken_ms = now;
+        if (life_of(e->actor, &life, &maxl)) {
+            int to = big(e) ? life - (int)(maxl * CUT[e->cls]) : 1;
+            if (to < 1) to = 1;
+            to = boss_mark(e, maxl, life, to);
+            if (to < life) set_life(e->actor, to);
+            e->life = to < life ? to : life;
+            rt_log("sekiro: posture broken, enemy %#llx broken, life %d -> %d of %d (%s, tier %d)", (unsigned long long)e->actor,
+                   life, e->life, maxl, class_name[e->cls], e->tier);
+        } else rt_log("sekiro: posture broken, enemy %#llx (life not readable)", (unsigned long long)e->actor);
+        return 1;
+    }
+    e->posture += add;
+    if (g_trace) rt_log("sekiro: deflect on %#llx, posture %.0f of %.0f", (unsigned long long)e->actor, e->posture, MAXP);
+    return 0;
+}
+
+// The player, from the parry-request check main+0x1d05930 (x0, read by the player's state selectors every frame they
+// run). The player's own hit list is read the same way as an enemy's: a first trial showed the enemies' AI never
+// asked QueryIsOnHitFlagGuardJust (a Lynel parried six times was never seen), so the player's side is the source now.
+static uint64_t g_player;
+static void point_player(Cpu *c) {
+    uint64_t p = c->x[0];
+    if (p == g_player || !live64(p + 0x228)) return;
+    g_player = p;
+    rt_log("sekiro: player %#llx", (unsigned long long)p);
+}
+
+// The guard reaction lookup (main+0x618838 on): the row is the guard result's name, the column "Data"; the attacker's
+// verb comes from the cell's AttackerActionVerb getter (main+0x1cb918c, +0x48) or, for a hit that forces a smash, its
+// ActionVerbForceSmash getter. At main+0x618918 that verb is in w8 and the guard result in w25 (6: GuardJustSuccess,
+// a parry). The attacker is the word among x19-x28 (and the object at +0x18 of x28) that leads to a life and is not
+// the player. A parry counts as a deflect on it; the deflect that fills its posture gets its species' stagger verb
+// (classify, species) instead of the table's.
+static uint64_t actor_in(uint64_t v) {
+    uint64_t t;
+    int l, m;
+    return v != g_player && safe64(v + 0x228, &t) && t && safe64(t + 0x2f8, &t) && t && life_of(v, &l, &m) && m > 0 &&
+           m < 10000000 ? v : 0;
+}
+static void point_attacker_verb(Cpu *c) {
+    if (!g_on || (uint32_t)c->x[25] != 6) return;
+    // First trial: none of x19-x28 is an actor itself (they are the guard calculator's parts and the hit's record), so
+    // the actor is a word inside one of them. The register and offset that lead to it are learned on the first parry
+    // (a search of 0x200 bytes behind each register, logged) and tried first after that.
+    static int lreg = -1, loff = -1;
+    uint64_t now = plat_now_ms(), who = 0, v;
+    if (lreg >= 0 && safe64(c->x[lreg] + (uint64_t)loff, &v)) who = actor_in(v);
+    for (int r = 19; r <= 28 && !who; r++)
+        for (int off = 0; off < 0x200 && !who; off += 8)
+            if (safe64(c->x[r] + (uint64_t)off, &v) && (who = actor_in(v))) {
+                if (lreg != r || loff != off) rt_log("sekiro: the attacker is at +%#x of x%d", off, r);
+                lreg = r, loff = off;
+            }
+    static int logged;
+    if (g_trace && logged < 12) {
+        logged++;
+        rt_log("sekiro: parry, table verb %u, attacker %#llx (x19-x28 %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx)",
+               (unsigned)c->x[8], (unsigned long long)who, (unsigned long long)c->x[19], (unsigned long long)c->x[20],
+               (unsigned long long)c->x[21], (unsigned long long)c->x[22], (unsigned long long)c->x[23],
+               (unsigned long long)c->x[24], (unsigned long long)c->x[25], (unsigned long long)c->x[26],
+               (unsigned long long)c->x[27], (unsigned long long)c->x[28]);
+    }
+    if (!who) return;
+    plat_mutex_lock(&lock);
+    Enemy *e = find(who, 1);
+    e->seen_ms = now;
+    if (!e->other && now - e->deflect_ms > 150 && deflect(e, now) && e->verb != V_NONE) c->x[8] = e->verb;
+    plat_mutex_unlock(&lock);
+}
+
+// ==== The posture bar
+// The scene camera, noted by the replay (vk_dlaa.c, vk_dlaa_draw, which runs for every draw) from each scene draw: rows 3-6 of TotK's scene
+// uniform block (c4 of the vertex stage, 0x940 bytes) are the view-projection, row-major, clip = row . (x, y, z, 1),
+// with ndc y up (runtime/shaders/dlaa_mv.comp). The scene's depth target is the widest D32 one drawn to; shadow maps
+// and reflections are narrower. The block is read at the replay, a frame or so after the game wrote it: close enough
+// for a bar. Two copies, so the present thread never reads one half written.
+static float g_cam[2][16];
+static int g_cam_i = -1, g_bar, g_scan, g_bar_player;
+static uint32_t g_cam_w;
+static int g_cam_scene;            // a camera named as the scene's has come: the widest-depth guesses are left out
+static uint64_t g_cam_addr, g_cam_ms;   // the block last copied, and when
+static int g_cam_busy;             // one replay thread copies at a time; another's draw of the same frame is skipped
+// scene: vk_dlaa.c knows this draw belongs to the scene it follows (note_camera); 0: any draw into a D32 depth target,
+// of which the widest one seen is taken for the scene's (shadow maps and reflections are narrower at the default
+// settings), used only until a camera named as the scene's has come. One block is copied every CAM_MS at most: the
+// game writes a frame's camera to one address and thousands of draws name it, and the copy asks the OS whether the
+// block reads.
+#define CAM_MS 4
+void sekiro_camera(uint64_t addr, uint32_t depth_w, int scene) {
+    if (!g_bar) return;
+    if (!scene && (g_cam_scene || depth_w < g_cam_w)) return;
+    uint64_t t = plat_now_ms();
+    if (addr == __atomic_load_n(&g_cam_addr, __ATOMIC_RELAXED) && t - __atomic_load_n(&g_cam_ms, __ATOMIC_RELAXED) < CAM_MS) return;
+    if (__atomic_exchange_n(&g_cam_busy, 1, __ATOMIC_ACQUIRE)) return;
+    if (scene) g_cam_scene = 1;
+    else if (depth_w > g_cam_w) g_cam_w = depth_w;
+    __atomic_store_n(&g_cam_addr, addr, __ATOMIC_RELAXED), __atomic_store_n(&g_cam_ms, t, __ATOMIC_RELAXED);
+    if (mem_guest_readable(addr, 64)) {
+        int i = __atomic_load_n(&g_cam_i, __ATOMIC_RELAXED) == 0;
+        memcpy(g_cam[i], (const void *)(uintptr_t)addr, 64);
+        __atomic_store_n(&g_cam_i, i, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_cam_busy, 0, __ATOMIC_RELEASE);
+}
+
+// ndc of a world point; 0 behind the camera.
+static int project(const float p[3], float *nx, float *ny) {
+    int i = __atomic_load_n(&g_cam_i, __ATOMIC_ACQUIRE);
+    if (i < 0) return 0;
+    const float *m = g_cam[i];
+    float c[4];
+    for (int r = 0; r < 4; r++) c[r] = m[r * 4] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3];
+    if (!(c[3] > 0.05f)) return 0;
+    *nx = c[0] / c[3], *ny = c[1] / c[3];
+    return *nx > -4 && *nx < 4 && *ny > -4 && *ny < 4;
+}
+
+// A sead::Matrix34f (rows of rotation x 3 then translation, 12 floats) at a: rows of unit length, square to each other.
+static int mtx34(uint64_t a, float t[3]) {
+    const float *m = (const float *)(uintptr_t)a;
+    for (int r = 0; r < 3; r++) {
+        float l = m[r * 4] * m[r * 4] + m[r * 4 + 1] * m[r * 4 + 1] + m[r * 4 + 2] * m[r * 4 + 2];
+        if (!(l > 0.97f && l < 1.03f)) return 0;
+        for (int q = r + 1; q < 3; q++)
+            if (fabsf(m[r * 4] * m[q * 4] + m[r * 4 + 1] * m[q * 4 + 1] + m[r * 4 + 2] * m[q * 4 + 2]) > 0.03f) return 0;
+    }
+    t[0] = m[3], t[1] = m[7], t[2] = m[11];
+    for (int k = 0; k < 3; k++)
+        if (!(fabsf(t[k]) < 20000)) return 0;
+    return fabsf(t[0]) + fabsf(t[1]) + fabsf(t[2]) > 1;
+}
+
+// TOTK_SEKIRO_POSSCAN=1 (test): where an actor keeps its place. Three looks a few seconds apart log every matrix in the
+// player's first 0x1000 bytes and behind its first 0x100 words (0x400 bytes each) that lands on the screen.
+static void posscan(uint64_t now) {
+    static uint64_t t0;
+    static int done;
+    if (!g_player || __atomic_load_n(&g_cam_i, __ATOMIC_ACQUIRE) < 0 || done >= 3) return;
+    if (!t0) t0 = now;
+    if (now - t0 < (uint64_t)done * 4000) return;
+    done++;
+    int logged = 0;
+    float t[3], nx, ny;
+    if (mem_guest_readable(g_player, 0x1000))
+        for (uint32_t o = 0; o + 48 <= 0x1000 && logged < 40; o += 4)
+            if (mtx34(g_player + o, t) && project(t, &nx, &ny) && fabsf(nx) < 1.2f && fabsf(ny) < 1.2f)
+                logged++, rt_log("sekiro: scan %d, player +%#x: (%.2f %.2f %.2f), ndc %.2f %.2f", done, o, t[0], t[1], t[2], nx, ny);
+    for (uint32_t w = 0; w < 0x800 && logged < 80; w += 8) {
+        uint64_t p;
+        if (!safe64(g_player + w, &p) || (p & 3) || !mem_guest_readable(p, 0x400)) continue;
+        for (uint32_t o = 0; o + 48 <= 0x400 && logged < 80; o += 4)
+            if (mtx34(p + o, t) && project(t, &nx, &ny) && fabsf(nx) < 1.2f && fabsf(ny) < 1.2f)
+                logged++, rt_log("sekiro: scan %d, player [+%#x] +%#x: (%.2f %.2f %.2f), ndc %.2f %.2f", done, w, o, t[0], t[1],
+                                 t[2], nx, ny);
+    }
+    if (!logged) rt_log("sekiro: scan %d found no matrix on the screen", done);
+}
+
+// An actor's place: the translation of the matrix at +0x150 of the object at +0x608, or at +0x314 of the one at +0x238.
+// The scan found both on the player (the same matrix: feet at the middle of the screen, 20 m apart after a walk); the
+// second is tried when the first does not hold a matrix.
+static const struct { uint16_t word, off; } places[] = {{0x608, 0x150}, {0x238, 0x314}};
+static int place(uint64_t actor, float t[3]) {
+    for (unsigned i = 0; i < sizeof places / sizeof places[0]; i++) {
+        uint64_t p = live64(actor + places[i].word);
+        if (p && !(p & 3) && mem_guest_readable(p + places[i].off, 48) && mtx34(p + places[i].off, t)) return 1;
+    }
+    return 0;
+}
+
+// The bars of this frame for the menu overlay (ui/menu.cpp, sekiro_draw): the enemies with posture, or broken in the
+// last BAR_BROKEN_MS, in front of the camera, HEAD of its class above its feet.
+#define BAR_BROKEN_MS 1500
+int sekiro_bars(SekiroBar *out, int max) {
+    if (!g_on || !g_bar || __atomic_load_n(&g_cam_i, __ATOMIC_ACQUIRE) < 0) return 0;
+    uint64_t now = plat_now_ms();
+    int n = 0;
+    float t[3], nx, ny;
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < NACT && n < max; i++) {
+        Enemy *e = &en[i];
+        int broken = e->broken_ms && now - e->broken_ms < BAR_BROKEN_MS;
+        if (!e->actor || e->other || (e->posture < 0.5 && !broken)) continue;
+        int ok_place = place(e->actor, t);
+        if (!e->place_logged) {
+            e->place_logged = 1;
+            if (ok_place) rt_log("sekiro: enemy %#llx at (%.1f %.1f %.1f)", (unsigned long long)e->actor, t[0], t[1], t[2]);
+            else rt_log("sekiro: enemy %#llx has no place at either word; no bar", (unsigned long long)e->actor);
+        }
+        if (!ok_place) continue;
+        t[1] += HEAD[e->cls];
+        if (!project(t, &nx, &ny)) continue;
+        out[n++] = (SekiroBar){nx, ny, broken ? 1.0f : (float)(e->posture / MAXP), broken};
+    }
+    plat_mutex_unlock(&lock);
+    if (g_bar_player && n < max && g_player && place(g_player, t)) {   // test: a half bar over Link
+        t[1] += 2.0f;
+        if (project(t, &nx, &ny)) out[n++] = (SekiroBar){nx, ny, 0.5f, 0};
+    }
+    return n;
+}
+
+// ==== Kubikiribocho (private weapon mod, actor Weapon_Lsword_KB): the blade mends itself when it fells an enemy.
+// The weapon Link carries is in a slot of his equipment handler (hand_weapon). A weapon's durability is its actor's life, read and written like an enemy's (life_of,
+// set_life). A kill counts when a tracked enemy's life reaches 0 within KB_HIT_MS of the blade losing durability, which
+// is how a blow of the blade itself shows: an enemy that dies to an arrow, a bomb or another weapon while the blade is
+// only carried gives nothing. The gain is by the enemy's kind (kb_gain) and stops at the blade's maximum.
+#define KB_NAME "Weapon_Lsword_KB"
+#define KB_HIT_MS 1500
+#define KB_MAX 150
+#define KB_FUSE_MAX 50   // the most the fused part holds: the blade's MaxRecordExtraLife in its files
+#define KB_SMALL 20
+#define KB_MEDIUM 60
+#define KB_LARGE 90
+static int g_kb, g_kb_trace, g_durbar;
+static int g_play;   // this look is in play: no screen of the game has the focus (sekiro_tick)
+// An actor's equipment handler is its part +0x230 (the game reads it so at main+0x476570: [[actor+0x228]+0x230], and
+// calls the handler's own methods on it, such as main+0x1b7004c). Every actor that carries equipment has one, an enemy
+// too, so the handler a message names (point_equip_message) is usually not Link's: his is read from his own table.
+#define EQUIP_PART 0x230
+// Kinds by actor name, longer prefixes first (the names are the game's: Enemy_Giant is the Hinox, Enemy_Golem the
+// Talus, Enemy_Mogurudo the Frox, Enemy_Sandworm the Molduga, Enemy_Drake the Gleeok, Enemy_Horablin the Horriblin,
+// Enemy_Assassin the Yiga, Enemy_Treant the Evermean). The blade mends on the iron in blood, so only flesh feeds it.
+// Nothing for: constructs (Enemy_Zonau_*: Soldier, Captain and Flux Constructs; Enemy_CDungeon: the Training
+// Construct; Enemy_Kohga_Golem: Kohga's machines, though not Enemy_Kohga_GolemRider, the man in them), a Talus (rock),
+// an Evermean (wood), a Chuchu (jelly), Phantom Ganon (gloom), and every Stal enemy (bones: "_Bone" in the name,
+// kb_gain).
+static const struct { const char *prefix; uint8_t gain; } kb_kinds[] = {
+    {"Enemy_Mogurudo_Baby", KB_SMALL},   {"Enemy_Mogurudo", KB_LARGE},        {"Enemy_Lynel", KB_LARGE},
+    {"Enemy_Giant", KB_LARGE},           {"Enemy_Sandworm", KB_LARGE},        {"Enemy_Drake", KB_LARGE},
+    {"Enemy_DungeonBoss", KB_LARGE},     {"Enemy_MiddleBoss", KB_LARGE},      {"Enemy_Ganondorf", KB_LARGE},
+    {"Enemy_Kohga_GolemRider", KB_LARGE}, {"Enemy_Assassin_Senior", KB_LARGE}, {"Enemy_Bokoblin_Boss", KB_MEDIUM},
+    {"Enemy_Moriblin", KB_MEDIUM},       {"Enemy_Horablin", KB_MEDIUM},       {"Enemy_Assassin_Middle", KB_MEDIUM},
+    {"Enemy_Zonau", 0},                  {"Enemy_CDungeon", 0},               {"Enemy_Kohga_Golem", 0},
+    {"Enemy_Golem", 0},                  {"Enemy_Treant", 0},                 {"Enemy_Chuchu", 0},
+    {"Enemy_PhantomGanon", 0},
+};
+// 0 for anything that is not an enemy (an ore, a crate, a horse) and for an enemy without flesh.
+static int kb_gain(const char *nm) {
+    if (strncmp(nm, "Enemy_", 6) || strstr(nm, "_Bone")) return 0;
+    if (!strncmp(nm, "Enemy_TAE", 9)) {   // Depths of the Kingdom: by the species letter where it has one, else small
+        uint8_t cls = C_SMALL, verb;
+        tae_class(nm + 9, &cls, &verb);
+        return cls >= C_LARGE ? KB_LARGE : cls == C_MEDIUM ? KB_MEDIUM : KB_SMALL;
+    }
+    for (unsigned i = 0; i < sizeof kb_kinds / sizeof kb_kinds[0]; i++)
+        if (!strncmp(nm, kb_kinds[i].prefix, strlen(kb_kinds[i].prefix))) return kb_kinds[i].gain;
+    return KB_SMALL;
+}
+// A slot of an equipment handler is a link to an actor, 0x18 bytes from +0x20: at +8 the link's record and at +0x10
+// the id it was made for. The record holds that id at +0x48 while the link is good and the actor at +0x40, whose state
+// word at +0x24 is 7 to 11 while it is being taken down (the game's own resolver, main+0xa15fc0 on). 0 if the slot
+// is empty; else the actor.
+static uint64_t link_actor(uint64_t entry) {
+    uint64_t rec, a, t;
+    int id = -1, rid = -1, st = 0;
+    if (!safe64(entry + 8, &rec) || !rec || (rec & 7) || !rd32(entry + 0x10, &id) || id == -1) return 0;
+    if (!rd32(rec + 0x48, &rid) || rid != id || !safe64(rec + 0x40, &a) || !a || (a & 7)) return 0;
+    if (!rd32(a + 0x24, &st) || st < 2 || (st >= 7 && st < 12) || !safe64(a + 0x228, &t) || !t) return 0;
+    return a;
+}
+static int equip_slot(uint64_t user, int slot, uint64_t *actor, char *nm, int n) {
+    uint64_t a = link_actor(user + 0x20 + 0x18 * (uint64_t)slot);
+    if (!a || !name_of(a, nm, n)) return 0;
+    *actor = a;
+    return 1;
+}
+// Any weapon that is not a bow or a shield (mods add kinds of their own, such as Weapon_LSaber_*).
+static int melee(const char *nm) { return !strncmp(nm, "Weapon_", 7) && strncmp(nm, "Weapon_Bow", 10) && strncmp(nm, "Weapon_Shield", 13); }
+// A weapon's durability. The life part's four numbers are the ones the AI query QueryActorLife hands out
+// (main+0x25c0da4): the life [+0x1830], the maximum [+0x1838], the extra life [+0x1840] and what is taken off the
+// maximum [+0x1848]. A weapon's own durability is the life; what is fused to it adds durability that is used up first
+// and leaves the life alone meanwhile (a blade at 127 stays at 127 while the fused part wears), which is the extra
+// life. The maximum is 0 when it does not read.
+static int weapon_life(uint64_t actor, int *life, int *maxl, int *extra) {
+    uint64_t lc = part(actor, 0x2f8), a = lc ? rd64(lc + 0x1830) : 0, b = lc ? rd64(lc + 0x1838) : 0;
+    uint64_t x = lc ? rd64(lc + 0x1840) : 0;
+    int m = 0;
+    *extra = 0;
+    if (!a || !rd32(a + 8, life)) return 0;
+    if (b) rd32(b + 8, &m);
+    if (x) rd32(x + 8, extra);
+    if (*extra < 0) *extra = 0;
+    *maxl = m > 0 ? m : 0;
+    return 1;
+}
+static int shield(const char *nm) { return !strncmp(nm, "Weapon_Shield", 13); }
+// One kind of equipment Link carries (a melee weapon, a shield): the slot of his equipment handler that held it last.
+typedef struct {
+    int (*is)(const char *nm);
+    const char *what;
+    int slot, shown;
+    uint64_t last, last_actor;
+} Carry;
+static Carry carry_weapon = {melee, "weapon", -1, 0, 0, 0}, carry_shield = {shield, "shield", -1, 0, 0, 0};
+// A kind Link carries: its actor, name, its own durability and maximum, and the durability of what is fused to it.
+// Which slot holds it is looked for again whenever the remembered one stops holding one; a search that finds none
+// logs every slot (the first dozen times for a weapon, the first two for a shield: Link often carries none), to show
+// what the slots hold then.
+static int carried(Carry *k, uint64_t *actor, char *nm, int n, int *life, int *maxl, int *extra) {
+    int got = 0;
+    uint64_t user = g_player ? part(g_player, EQUIP_PART) : 0;
+    if (!user) return 0;
+    if (k->slot >= 0 && equip_slot(user, k->slot, actor, nm, n) && k->is(nm)) got = 1;
+    else {
+        uint64_t now = plat_now_ms();
+        if (now - k->last < 1000) return 0;   // a search asks the OS about each slot: once a second at most
+        k->last = now, k->slot = -1;
+        char names[8][48];
+        int has[8];
+        for (int i = 0; i < 8; i++) {
+            uint64_t a;
+            has[i] = equip_slot(user, i, &a, names[i], sizeof names[i]);
+            if (has[i] && k->slot < 0 && k->is(names[i])) k->slot = i;
+        }
+        if (k->slot < 0 && k->shown < (k == &carry_weapon ? 12 : 2)) {
+            k->shown++;
+            rt_log("kubikiri: no %s in Link's equipment slots:", k->what);
+            for (int i = 0; i < 8; i++)
+                if (has[i]) rt_log("kubikiri:   slot %d: %s", i, names[i]);
+        }
+        got = k->slot >= 0 && equip_slot(user, k->slot, actor, nm, n);
+    }
+    if (!got) return 0;
+    if (!weapon_life(*actor, life, maxl, extra)) {
+        if (*actor != k->last_actor) k->last_actor = *actor, rt_log("kubikiri: %s is in slot %d, but its durability does not read", nm, k->slot);
+        return 0;
+    }
+    if (*actor != k->last_actor) k->last_actor = *actor, rt_log("kubikiri: slot %d holds %s: durability %d of %d, fused part %d", k->slot, nm, *life, *maxl, *extra);
+    if (*maxl <= 0) *maxl = *life;
+    return 1;
+}
+static int hand_weapon(uint64_t *actor, char *nm, int n, int *life, int *maxl, int *extra) {
+    return carried(&carry_weapon, actor, nm, n, life, maxl, extra);
+}
+// What is fused to a weapon: the weapon's part +0x428 keeps its attachments as links (the game walks them at
+// main+0x1bf3e70: a list at +0x58 with its count at +8, its room at +0x18 and its entries at +0x10, 0xa8 bytes each
+// with the link at +0x60). The first attachment's actor and name; 0 if nothing is fused.
+static int fused_to(uint64_t weapon, char *nm, int n) {
+    uint64_t p = part(weapon, 0x428), list, ents;
+    int cnt = 0, room = 0;
+    if (!p || !safe64(p + 0x58, &list) || !list || !rd32(list + 8, &cnt) || !rd32(list + 0x18, &room)) return 0;
+    if (cnt > room) cnt = room;
+    if (cnt <= 0 || cnt > 16 || !safe64(list + 0x10, &ents) || !ents) return 0;
+    for (int i = 0; i < cnt; i++) {
+        uint64_t a = link_actor(ents + 0xa8 * (uint64_t)i + 0x60);
+        if (a && name_of(a, nm, n)) return 1;
+    }
+    return 0;
+}
+static void set_extra(uint64_t actor, int v) {
+    uint64_t lc = part(actor, 0x2f8), x = lc ? rd64(lc + 0x1840) : 0;
+    if (x && ok(x + 8, 4)) *(volatile uint32_t *)(uintptr_t)(x + 8) = (uint32_t)v;
+}
+// The blade, if it is that weapon.
+static int kb_blade(uint64_t *actor, int *life, int *maxl, int *extra) {
+    char nm[32];
+    return hand_weapon(actor, nm, sizeof nm, life, maxl, extra) && !strcmp(nm, KB_NAME);
+}
+// The durability bars (ui/menu.cpp, durability_draw): what the last look found Link carrying, the weapon and the
+// shield. Written by the game thread and read by the present thread a word at a time; a bar one look late or a frame
+// torn between two values is of no consequence. A look is taken only in play (sekiro_tick), so a value older than
+// 400 ms means a menu of the game is open, and the bars go.
+typedef struct { volatile int life, max; volatile uint64_t ms; uint64_t actor; int top; } Bar;
+static Bar g_bar_weapon, g_bar_shield;
+static int bar_read(const Bar *b, int *life, int *maxl) {
+    if (!g_durbar || !b->max || plat_now_ms() - b->ms > 400) return 0;
+    *life = b->life, *maxl = b->max;
+    return 1;
+}
+int durability_bar(int *life, int *maxl) { return bar_read(&g_bar_weapon, life, maxl); }
+int shield_bar(int *life, int *maxl) { return bar_read(&g_bar_shield, life, maxl); }
+// The bar's full length is the most this piece has shown: its maximum, more with a fused part.
+static void bar_set(Bar *b, int held, uint64_t actor, int total, int maxl, uint64_t now) {
+    if (!held) { b->max = 0; return; }
+    if (actor != b->actor) b->actor = actor, b->top = 0;
+    if (maxl > b->top) b->top = maxl;
+    if (total > b->top) b->top = total;
+    b->life = total, b->max = b->top, b->ms = now;
+}
+static uint64_t g_kb_hit_ms;   // when the blade last lost durability
+static int g_kb_life = -1;     // its durability with the fused part's at the last look (-1: not in hand)
+// Every look (sekiro_tick), before the enemies: the weapon in hand for the durability bar (its own durability plus
+// the fused part's), and for the blade a drop in that sum is a blow struck with it.
+static void kb_look(uint64_t now) {
+    uint64_t a = 0;
+    int life = 0, maxl = 0, extra = 0;
+    char nm[32];
+    int held = hand_weapon(&a, nm, sizeof nm, &life, &maxl, &extra);
+    static char last[32];
+    int total = life + extra;
+    if (g_durbar && g_play) {
+        bar_set(&g_bar_weapon, held, a, total, maxl, now);
+        uint64_t sa = 0;
+        int sl = 0, sm = 0, sx = 0;
+        char sn[32];
+        int sh = carried(&carry_shield, &sa, sn, sizeof sn, &sl, &sm, &sx);
+        bar_set(&g_bar_shield, sh, sa, sh ? sl + sx : 0, sm, now);
+    }
+    if (held && strcmp(last, nm)) {   // a change of weapon: rare, and it shows the readout found Link's hand
+        snprintf(last, sizeof last, "%s", nm);
+        char fn[48];
+        int f = fused_to(a, fn, sizeof fn);
+        rt_log("kubikiri: in Link's hand: %s, durability %d of %d, fused part %d (%s)", nm, life, maxl, extra, f ? fn : "nothing fused");
+    } else if (!held) last[0] = 0;
+    if (!g_kb) return;
+    if (!held || strcmp(nm, KB_NAME)) {
+        if (g_kb_life >= 0 && g_kb_trace) rt_log("kubikiri: the blade is no longer in hand");
+        g_kb_life = -1;
+        return;
+    }
+    // A blow takes one from the fused part while it lasts and from the blade after: the sum of the two drops either way.
+    if (g_kb_life < 0) rt_log("kubikiri: the blade is in hand, durability %d of %d, fused part %d", life, maxl, extra);
+    else if (total < g_kb_life) {
+        g_kb_hit_ms = now;
+        if (g_kb_trace) rt_log("kubikiri: a blow, durability %d -> %d (blade %d, fused part %d)", g_kb_life, total, life, extra);
+    } else if (total > g_kb_life && g_kb_trace) rt_log("kubikiri: durability %d -> %d (blade %d, fused part %d; not from here)", g_kb_life, total, life, extra);
+    g_kb_life = total;
+}
+// A tracked enemy's life has just reached 0.
+static void kb_kill(uint64_t enemy, uint64_t now) {
+    char nm[64];
+    uint64_t a;
+    int life, maxl, extra;
+    if (!name_of(enemy, nm, sizeof nm)) return;
+    int gain = kb_gain(nm), struck = g_kb_hit_ms && now - g_kb_hit_ms <= KB_HIT_MS;
+    if (!gain) {
+        if (g_kb_trace && !strncmp(nm, "Enemy_", 6)) rt_log("kubikiri: %s fell: no flesh, nothing to mend on", nm);
+        return;
+    }
+    if (!kb_blade(&a, &life, &maxl, &extra) || life <= 0) {
+        if (g_kb_trace) rt_log("kubikiri: %s fell, the blade not in hand", nm);
+        return;
+    }
+    if (!struck) {
+        if (g_kb_trace) rt_log("kubikiri: %s fell, but not to the blade (no blow in the last %d ms)", nm, KB_HIT_MS);
+        return;
+    }
+    // The blade's maximum is its file's MaxLife (KB_MAX), whatever the actor reports. What the blade cannot hold goes
+    // to the fused part, if something is fused, up to KB_FUSE_MAX: the game grants a weapon's fuse durability once and
+    // never again, so a part that has been worn out would otherwise stay at nothing through every later fuse.
+    // Durability already over either limit is left alone.
+    char fn[48] = "";
+    int to = life + gain > KB_MAX ? KB_MAX : life + gain, over = life + gain - to, xto = extra;
+    if (to < life) to = life, over = 0;
+    if (over > 0 && fused_to(a, fn, sizeof fn)) xto = extra + over > KB_FUSE_MAX ? KB_FUSE_MAX : extra + over;
+    if (xto < extra) xto = extra;
+    if (to != life) set_life(a, to);
+    if (xto != extra) set_extra(a, xto);
+    if (g_kb_life >= 0) g_kb_life += to - life + xto - extra;   // the sum kb_look follows, so the gain is not taken for a change from elsewhere
+    (void)maxl;
+    if (xto != extra) rt_log("kubikiri: %s fell to the blade: durability %d -> %d of %d, fused part (%s) %d -> %d of %d (+%d)", nm, life, to, KB_MAX, fn, extra, xto, KB_FUSE_MAX, gain);
+    else rt_log("kubikiri: %s fell to the blade: durability %d -> %d of %d (+%d)", nm, life, to, KB_MAX, gain);
+}
+
+// What an actor receives: the handler main+0x616e7c (x0, kept in x19, is the actor's part with the actor at +0x38; the
+// guard reaction lookup of point_attacker_verb is inside it) runs on the actor that is hit, so an enemy the player hits
+// is known from its first hit on, not only once it has attacked into a parry. At main+0x616f3c the part has passed the
+// handler's first checks. The actor is live here: the layout check alone (live64), no OS call.
+static void point_receive(Cpu *c) {
+    if (!g_on && !g_kb) return;
+    uint64_t a = live64(c->x[19] + 0x38);
+    static uint64_t calls, last_log;
+    calls++;
+    if (!a || a == g_player || !live64(a + 0x228)) return;
+    char an[16];
+    if (name_of(a, an, sizeof an) && !strcmp(an, "Player")) {   // Link himself: remembered, never tracked
+        if (!g_player) g_player = a, rt_log("sekiro: player %#llx (by name)", (unsigned long long)a);
+        return;
+    }
+    int l, m;
+    if (!life_of(a, &l, &m) || l <= 0 || m <= 0 || m >= 10000000) return;
+    plat_mutex_lock(&lock);
+    if (!find(a, 0)) {
+        Enemy *e = find(a, 1);
+        e->seen_ms = plat_now_ms();
+    }
+    plat_mutex_unlock(&lock);
+    uint64_t now = plat_now_ms();
+    if (g_trace && now - last_log > 10000) last_log = now, rt_log("sekiro: the receive handler ran %llu times", (unsigned long long)calls);
+}
+
+// Master Sword keep. The player's equipment handler (main+0xe25b90) takes its messages through a jump table at
+// main+0xe26228 (w8 the message, [x19+0x3d0] the slot, slot 0 the weapon in hand). Three of them break the weapon in
+// that slot with main+0x1b70854: 0x75e90002 (durability gone) asks main+0x1b7057c first, which for a weapon whose
+// PouchContentParam SpecialDeal is MasterSword puts it to sleep instead (it sets PlayerStatus.IsMasterSwordSleeping;
+// main+0xd610f4 gives the pouch Weapon_Sword_070_Broken while that flag is set); 0x75e90003 and 0x75e90010 (a thrown
+// weapon, main+0x1b6a290) go straight to the break with no such check, so a Master Sword in hand that gets one of them
+// would shatter like any weapon and leave the pouch for good. A player lost it that way in the Challenge Mode
+// Ganondorf fight; which of the two messages did it is not known yet, hence the log. Here either message for the
+// Master Sword in slot 0 becomes 0x75e90002, so the game's own Master Sword path runs.
+// Slot 1 is the second weapon, which only the dual-wield mod fills (a copy made by name, with no pouch entry of its
+// own). main+0x1b70854 maps the slot to a pouch category with main+0x1c93c30 (3 bow, 4 shield, anything else the
+// weapons) and takes away the item at that category's EquipIndex: the weapon in Link's right hand. So a broken left
+// sword cost the player the right-hand weapon, a Master Sword included (it shattered: slot 1 never gets the sleep). A
+// break message for slot 1 becomes 0x75e90001, which the jump table sends to the handler's common end: nothing is
+// taken, and the left sword stays in hand.
+#define MSG_IGNORED 0x75e90001u
+#define MSG_BROKEN 0x75e90002u
+#define MSG_BROKEN_FORCED 0x75e90003u
+#define MSG_BROKEN_THROWN 0x75e90010u
+static int g_mskeep, g_name_tried;
+static void point_equip_message(Cpu *c) {
+    uint32_t msg = (uint32_t)c->x[8];
+    if (msg != MSG_BROKEN && msg != MSG_BROKEN_FORCED && msg != MSG_BROKEN_THROWN) return;
+    uint64_t user = c->x[19];
+    int slot;
+    if (!rd32(user + 0x3d0, &slot) || slot < 0 || slot >= 8) return;
+    // The slot's entry is a link (link_actor). Until the Kubikiribocho work this read the link's record as if it were
+    // the actor, so the name never read ("?" in every log line) and the Master Sword in hand was never recognised.
+    uint64_t entry = user + 0x20 + 0x18 * (uint64_t)slot, actor = link_actor(entry);
+    char name[64] = "?";
+    if (!actor || !name_of(actor, name, sizeof name)) strcpy(name, "?");
+    int keep = g_mskeep && slot == 0 && msg != MSG_BROKEN && !strcmp(name, "Weapon_Sword_070");
+    int left = g_mskeep && slot == 1;
+    rt_log("mastersword: break message %#x for slot %d (%s)%s", msg, slot, name,
+           keep ? ": for the Master Sword in hand, run as running out of energy if it is a break"
+                : left ? ": the second weapon's break ignored (it would take the right-hand weapon)" : "");
+    if (!keep && !left) return;
+    // 0x75e90003 and 0x75e90010 are not always breaks: their path first offers the slot to main+0x1b70964, which can
+    // take it back without one (it returns 1; a forced 0x75e90003 on slot 0 came several times a minute in play with
+    // nothing broken), and only when it declines does the break follow. That offer is made here, as the game would;
+    // if it was taken, the message ends there. Otherwise the Master Sword's message becomes 0x75e90002 (its path puts
+    // the sword to sleep) and the second weapon's ends without a break.
+    int took = 0;
+    if (msg != MSG_BROKEN) {
+        uint64_t save[19];
+        memcpy(save, c->x, sizeof save);
+        took = (int)(rt_call(c, ldr_module(0)->base + 0x1b70964, 2, user, (uint64_t)slot) & 1);
+        memcpy(c->x, save, sizeof save);
+    }
+    if (took) rt_log("mastersword: the slot was taken back without a break");
+    c->x[8] = keep && !took ? MSG_BROKEN : MSG_IGNORED;
+}
+
+// Every pad read: hits on the known enemies (a life drop) and the drain; an enemy whose actor no longer reads, or
+// whose life is 0, is forgotten.
+void sekiro_tick(void) {
+    if (!g_on && !g_kb && !g_durbar) return;
+    uint64_t now = plat_now_ms();
+    static uint64_t last;
+    if (now - last < 33) return;         // 30 looks a second: a parry flag lasts a few frames, every read asks the OS
+    double dt = last ? (double)(now - last) / 1000.0 : 0;
+    last = now;
+    if (g_scan) posscan(now);
+    if (!g_name_tried && g_player) {   // names already come from NAME_WORD_DEFAULT; the player's shows they read
+        char pn[32] = "?";
+        g_name_tried = 1;
+        if (!name_of(g_player, pn, sizeof pn)) learn_name(g_player);
+        else rt_log("sekiro: names read at +%#x (the player is \"%s\")", g_name_word, pn);
+    }
+    g_play = !menu_cursor_game_menu();
+    if (g_kb || g_durbar) kb_look(now);
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < NACT; i++) {
+        Enemy *e = &en[i];
+        if (!e->actor) continue;
+        uint64_t t;
+        // Deflects come from the guard reaction point alone: the enemy's own hit list flag (parried) also fired on
+        // parries that point had counted, and reading it every look cost time for nothing.
+        int life, maxl;
+        int there = safe64(e->actor + 0x228, &t) && t && life_of(e->actor, &life, &maxl);
+        if (!there || life <= 0) {
+            if (g_kb && there && e->life > 0) kb_kill(e->actor, now);   // it still reads and its life has just run out: a kill
+            memset(e, 0, sizeof *e);
+            continue;
+        }
+        e->seen_ms = now;
+        if (!e->named && !e->reclassed && g_name_word >= 0) e->reclassed = 1, e->maxlife = maxl, classify(e);
+        if (e->other || !g_on) {   // its damage and posture are the game's own (all of them with the posture off)
+            e->life = life, e->maxlife = maxl;
+            continue;
+        }
+        {
+            // A hit's damage, scaled after the fact: an enemy whose posture holds gets GUARDED of it back, a staggered
+            // one loses OPEN of it (never below 1 life here; the next hit kills). A blow that took the last life cannot
+            // be given back: the enemy is already dying.
+            if (life < e->life && life > 0) {
+                int d = e->life - life, to;
+                int staggered = e->broken_ms && now - e->broken_ms < STAGGER_MS;
+                to = staggered ? e->life - (int)(d * OPEN + 0.5) : e->life - (int)(d * GUARDED + 0.5);
+                if (to < 1) to = 1;
+                if (to > e->life) to = e->life;
+                to = boss_mark(e, maxl, life, to);
+                if (to != life) set_life(e->actor, to);
+                if (g_trace) rt_log("sekiro: damage %d on %#llx %s, life %d -> %d", d, (unsigned long long)e->actor,
+                                    staggered ? "staggered" : "guarded", e->life, to);
+                life = to;
+                e->posture += per_deflect(e) / 5;
+                if (e->posture > MAXP - 1) e->posture = MAXP - 1;   // hits alone never break; the deflect does
+                e->last_ms = now;
+                if (g_trace) rt_log("sekiro: hit on %#llx, life %d -> %d, posture %.0f", (unsigned long long)e->actor,
+                                    e->life, life, e->posture);
+            }
+            e->life = life, e->maxlife = maxl;
+        }
+        if (now - e->last_ms > IDLE_MS && e->posture > 0) {
+            e->posture -= REGEN * dt;
+            if (e->posture < 0) e->posture = 0;
+        }
+    }
+    plat_mutex_unlock(&lock);
+}
+
+void sekiro_init(void) {
+    g_on = rt_knob("SEKIRO", "1") != 0, g_trace = rt_knob("SEKIRO_TRACE", "0") != 0;
+    g_bar = g_on && rt_knob("SEKIRO_BAR", "1") != 0, g_scan = rt_knob("SEKIRO_POSSCAN", "0") != 0;
+    g_bar_player = rt_knob("SEKIRO_BAR_PLAYER", "0") != 0;
+    g_boss_half = rt_knob("SEKIRO_BOSS_HALF", "0") != 0;
+    // The player (for actor names) and the Master Sword keep work with the posture off too.
+    rt_inline_host(0x1d05930, point_player);
+    if (g_name_word < 0) g_name_word = NAME_WORD_DEFAULT, g_name_off = -1;
+    g_mskeep = rt_knob("MS_KEEP", "1") != 0;
+    if (!rt_inline_host(0xe26228, point_equip_message)) rt_log("mastersword: the equipment message point is not built in");
+    else rt_log("mastersword: %s", g_mskeep ? "a forced or thrown break of the Master Sword in hand puts it to sleep, "
+                                                "and a broken second (left) weapon no longer takes the right-hand one"
+                                              : "off (MS_KEEP=0), break messages logged only");
+    // The Kubikiribocho's mending needs the receive point (which enemies are being hit) and works with the posture off.
+    g_kb = rt_knob("KUBIKIRI", "1") != 0, g_kb_trace = rt_knob("KUBIKIRI_TRACE", "0") != 0;
+    g_durbar = rt_knob("DURABILITY_BAR", "1") != 0;   // needs only the equipment message point, set above
+    int recv = g_on || g_kb ? rt_inline_host(0x616f3c, point_receive) : 0;
+    if (g_kb && !recv) g_kb = 0, rt_log("kubikiri: the receive point is not built in; the blade does not mend");
+    else if (g_kb) rt_log("kubikiri: on (%s mends by %d, %d or %d when it fells an enemy)", KB_NAME, KB_SMALL, KB_MEDIUM, KB_LARGE);
+    if (!g_on) { rt_log("sekiro: off (SEKIRO=0)"); return; }
+    int n = rt_inline_host(0x618918, point_attacker_verb);
+    if (!recv) rt_log("sekiro: the receive point is not built in; only parried enemies take less damage");
+    if (!n) { rt_log("sekiro: the guard-reaction point is not built in; posture off"); g_on = 0; return; }
+    rt_log("sekiro: posture on (deflects to break by class and tier; hits take %.0f%% of their damage, %.0f%% when staggered)",
+           GUARDED * 100, OPEN * 100);
+}
