@@ -854,14 +854,11 @@ static void link_command(char out[48]) {
 // Which skill plays: the mod runs all four on the game's command CutAfterJump, and its clip's name was not found from
 // the command's object (a search four pointers deep, play test 2026-12-16), so the commands before it say which (the same play test): a side hop (SideStep,
 // CutAfterJumpSt, SideStepLand) is the Back Slice, a jump (Jump, CutJumpSt) the Helm Splitter; a back flip is the
-// game's own attack; with neither, from the lock-on's stance it is the Ending Blow. With the Master Sword in hand
-// that last case is the Ending Blow or the Mortal Draw (the user fires the Mortal Draw while locked on too, the same
-// play test), which the commands do not tell apart: its damage is left as the mod has it, and where the sword is
-// then is logged (in the hand or in its sheath), to tell them apart by it later. The Mortal Draw's own rules need the
-// hit before the game applies it.
+// game's own attack; with neither, from the lock-on's stance it is the Ending Blow, unless the Master Sword is in
+// its sheath as the command begins: the Mortal Draw (the user fires it while locked on too), whose damage is left as
+// the mod has it. The Mortal Draw's own rules need the hit before the game applies it.
 enum { TP_NONE, TP_BACK_SLICE, TP_HELM_SPLITTER, TP_ENDING_BLOW, TP_MORTAL_DRAW };
-static const char *const TP_NAME[] = {"none", "Back Slice", "Helm Splitter", "Ending Blow",
-                                      "Ending Blow or Mortal Draw (the Master Sword)"};
+static const char *const TP_NAME[] = {"none", "Back Slice", "Helm Splitter", "Ending Blow", "Mortal Draw"};
 // (the game's own attack on that command is recorded too, as "none")
 static const float TP_MULT[] = {1.0f, 1.5f, 2.1f, 2.0f, 1.0f};
 #define TP_BEFORE_MS 2000   // a side hop or a jump this long before the attack's command belongs to it
@@ -871,6 +868,9 @@ static int g_tp_on;
 static struct { char cmd[24]; uint64_t ms; } tp_hist[8];   // the commands before this one, newest first
 static int g_tp_skill;                 // the skill of the CutAfterJump that plays or last played
 static uint64_t g_tp_start, g_tp_end;  // when its command began, and ended (0: it plays)
+static void to_frame(const float m[12], const float w[3], float out[3]) {   // a world direction in the frame of m
+    for (int k = 0; k < 3; k++) out[k] = w[0] * m[k] + w[1] * m[4 + k] + w[2] * m[8 + k];
+}
 static void tp_command(const char *cmd, uint64_t now) {
     if (g_tp_start && !g_tp_end) g_tp_end = now;
     if (!strcmp(cmd, "CutAfterJump")) {
@@ -883,19 +883,19 @@ static void tp_command(const char *cmd, uint64_t now) {
             else if (!strncmp(h, "BackFlip", 8)) skill = TP_NONE;
         }
         if (skill < 0) {
-            skill = !strcmp(g_weapon, "Weapon_Sword_070") ? TP_MORTAL_DRAW
-                    : !strncmp(tp_hist[0].cmd, "LockOn", 6) ? TP_ENDING_BLOW : TP_NONE;
-            // Where the sword is in Link's own frame (his matrix's columns are his axes in the world): in its sheath
-            // at his hip or in his hand. The distance alone did not separate the two (play test 2026-12-16: 0.30 to
-            // 0.41 m and 0.52 to 0.54 m, with a sword just swung in both groups).
-            float lm[12], lt[3], wt[3];
-            if (skill == TP_MORTAL_DRAW && g_weapon_actor && place_m(g_player, lm) && place(g_weapon_actor, wt)) {
-                lt[0] = wt[0] - lm[3], lt[1] = wt[1] - lm[7], lt[2] = wt[2] - lm[11];
-                rt_log("tp: the Master Sword in Link's frame: %.2f along his x, %.2f up, %.2f along his z (after %s, %s)",
-                       lt[0] * lm[0] + lt[1] * lm[4] + lt[2] * lm[8], lt[0] * lm[1] + lt[1] * lm[5] + lt[2] * lm[9],
-                       lt[0] * lm[2] + lt[1] * lm[6] + lt[2] * lm[10], *tp_hist[0].cmd ? tp_hist[0].cmd : "nothing",
-                       *tp_hist[1].cmd ? tp_hist[1].cmd : "nothing");
+            // The Master Sword in its sheath as the command begins: the Mortal Draw. The sheath is fixed to Link, so
+            // the sword's own y axis then lies the same way in his frame every time: (-0.98, 0.16 to 0.21, 0.06) in
+            // five Mortal Draws of the play test of 2026-12-16 (Link did not move in them), against (-0.74 to -0.92,
+            // 0.40 to 0.48, ...) in the hand before five Ending Blows (he leapt 4 to 7 m). Not read: no skill.
+            float lm[12], wm[12], y[3], ay[3];
+            int sheathed = 0;
+            if (!strcmp(g_weapon, "Weapon_Sword_070") && g_weapon_actor && place_m(g_player, lm) &&
+                place_m(g_weapon_actor, wm)) {
+                y[0] = wm[1], y[1] = wm[5], y[2] = wm[9];
+                to_frame(lm, y, ay);
+                sheathed = ay[0] < -0.95f && ay[1] < 0.30f;
             }
+            skill = sheathed ? TP_MORTAL_DRAW : !strncmp(tp_hist[0].cmd, "LockOn", 6) ? TP_ENDING_BLOW : TP_NONE;
         }
         g_tp_skill = skill, g_tp_start = now, g_tp_end = 0;
         rt_log("tp: %s (after %s, %s; %s in hand)", TP_NAME[skill], *tp_hist[0].cmd ? tp_hist[0].cmd : "nothing",
@@ -914,9 +914,6 @@ static void tp_command(const char *cmd, uint64_t now) {
 // TP_RECORDS skills of a run.
 #define TP_RECORDS 80
 static int g_tp_record, g_tp_recorded;
-static void to_frame(const float m[12], const float w[3], float out[3]) {   // a world direction in the frame of m
-    for (int k = 0; k < 3; k++) out[k] = w[0] * m[k] + w[1] * m[4 + k] + w[2] * m[8 + k];
-}
 static void tp_record(uint64_t now) {
     static uint64_t of;   // the skill (its start) the count was last raised for
     float lm[12], wm[12], d[3], sp[3] = {0}, ay[3] = {0}, az[3] = {0}, ep[3] = {0}, t[3];
