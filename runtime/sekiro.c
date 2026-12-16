@@ -403,6 +403,20 @@ static int mtx34(uint64_t a, float t[3]) {
     return fabsf(t[0]) + fabsf(t[1]) + fabsf(t[2]) > 1;
 }
 
+// An actor's matrix as place finds it (the 12 floats, rows of rotation with the translation in the fourth column).
+static const struct { uint16_t word, off; } places_m[] = {{0x608, 0x150}, {0x238, 0x314}};
+static int place_m(uint64_t actor, float m[12]) {
+    float t[3];
+    for (unsigned i = 0; i < sizeof places_m / sizeof places_m[0]; i++) {
+        uint64_t p = live64(actor + places_m[i].word);
+        if (p && !(p & 3) && mem_guest_readable(p + places_m[i].off, 48) && mtx34(p + places_m[i].off, t)) {
+            memcpy(m, (const void *)(uintptr_t)(p + places_m[i].off), 48);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // TOTK_SEKIRO_POSSCAN=1 (test): where an actor keeps its place. Three looks a few seconds apart log every matrix in the
 // player's first 0x1000 bytes and behind its first 0x100 words (0x400 bytes each) that lands on the screen.
 static void posscan(uint64_t now) {
@@ -870,10 +884,17 @@ static void tp_command(const char *cmd, uint64_t now) {
         if (skill < 0) {
             skill = !strcmp(g_weapon, "Weapon_Sword_070") ? TP_MORTAL_DRAW
                     : !strncmp(tp_hist[0].cmd, "LockOn", 6) ? TP_ENDING_BLOW : TP_NONE;
-            float lt[3], wt[3];
-            if (skill == TP_MORTAL_DRAW && g_weapon_actor && place(g_player, lt) && place(g_weapon_actor, wt))
-                rt_log("tp: the Master Sword is %.2f m from Link's feet level with the ground and %.2f m above them",
-                       sqrtf((wt[0] - lt[0]) * (wt[0] - lt[0]) + (wt[2] - lt[2]) * (wt[2] - lt[2])), wt[1] - lt[1]);
+            // Where the sword is in Link's own frame (his matrix's columns are his axes in the world): in its sheath
+            // at his hip or in his hand. The distance alone did not separate the two (play test 2026-12-16: 0.30 to
+            // 0.41 m and 0.52 to 0.54 m, with a sword just swung in both groups).
+            float lm[12], lt[3], wt[3];
+            if (skill == TP_MORTAL_DRAW && g_weapon_actor && place_m(g_player, lm) && place(g_weapon_actor, wt)) {
+                lt[0] = wt[0] - lm[3], lt[1] = wt[1] - lm[7], lt[2] = wt[2] - lm[11];
+                rt_log("tp: the Master Sword in Link's frame: %.2f along his x, %.2f up, %.2f along his z (after %s, %s)",
+                       lt[0] * lm[0] + lt[1] * lm[4] + lt[2] * lm[8], lt[0] * lm[1] + lt[1] * lm[5] + lt[2] * lm[9],
+                       lt[0] * lm[2] + lt[1] * lm[6] + lt[2] * lm[10], *tp_hist[0].cmd ? tp_hist[0].cmd : "nothing",
+                       *tp_hist[1].cmd ? tp_hist[1].cmd : "nothing");
+            }
         }
         g_tp_skill = skill, g_tp_start = now, g_tp_end = 0;
         rt_log("tp: %s (after %s, %s; %s in hand)", TP_NAME[skill], *tp_hist[0].cmd ? tp_hist[0].cmd : "nothing",
