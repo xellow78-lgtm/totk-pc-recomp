@@ -890,18 +890,26 @@ static void tp_command(const char *cmd, uint64_t now) {
             else if (!strcmp(h, "Jump") || !strcmp(h, "CutJumpSt")) skill = TP_HELM_SPLITTER;
             else if (!strncmp(h, "BackFlip", 8)) skill = TP_NONE;
         }
+        // The mod's skills are a one-handed sword's: with any other weapon the command is the game's own attack (a
+        // greatsword's after a side hop was taken for a Back Slice, play test 2026-12-16).
+        if (strncmp(g_weapon, "Weapon_Sword_", 13)) skill = TP_NONE;
         if (skill < 0) {
             // The Master Sword in its sheath as the command begins: the Mortal Draw. The sheath is fixed to Link, so
             // the sword's own y axis then lies the same way in his frame every time: (-0.98, 0.16 to 0.21, 0.06) in
             // five Mortal Draws of the play test of 2026-12-16 (Link did not move in them), against (-0.74 to -0.92,
             // 0.40 to 0.48, ...) in the hand before five Ending Blows (he leapt 4 to 7 m). Not read: no skill.
-            float lm[12], wm[12], y[3], ay[3];
+            // The sword's place must be the sheath's too, (-0.30 to -0.35, 0.75 to 0.78, 0.03) there: the axis alone
+            // also fits a sword in the hand at a swing's end (a "Mortal Draw" right after CutS4, 2026-12-16).
+            float lm[12], wm[12], y[3], ay[3], d[3], sp[3];
             int sheathed = 0;
             if (!strcmp(g_weapon, "Weapon_Sword_070") && g_weapon_actor && place_m(g_player, lm) &&
                 place_m(g_weapon_actor, wm)) {
                 y[0] = wm[1], y[1] = wm[5], y[2] = wm[9];
                 to_frame(lm, y, ay);
-                sheathed = ay[0] < -0.95f && ay[1] < 0.30f;
+                d[0] = wm[3] - lm[3], d[1] = wm[7] - lm[7], d[2] = wm[11] - lm[11];
+                to_frame(lm, d, sp);
+                sheathed = ay[0] < -0.95f && ay[1] < 0.30f && sp[0] > -0.42f && sp[0] < -0.24f && sp[1] > 0.68f &&
+                           sp[1] < 0.85f && sp[2] > -0.06f && sp[2] < 0.12f;
             }
             skill = sheathed ? TP_MORTAL_DRAW : !strncmp(tp_hist[0].cmd, "LockOn", 6) ? TP_ENDING_BLOW : TP_NONE;
         }
