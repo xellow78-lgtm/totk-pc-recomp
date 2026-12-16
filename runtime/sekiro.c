@@ -890,9 +890,9 @@ static void tp_command(const char *cmd, uint64_t now) {
             else if (!strcmp(h, "Jump") || !strcmp(h, "CutJumpSt")) skill = TP_HELM_SPLITTER;
             else if (!strncmp(h, "BackFlip", 8)) skill = TP_NONE;
         }
-        // The mod's skills are a one-handed sword's: with any other weapon the command is the game's own attack (a
-        // greatsword's after a side hop was taken for a Back Slice, play test 2026-12-16).
-        if (strncmp(g_weapon, "Weapon_Sword_", 13)) skill = TP_NONE;
+        // The mod's skills are a sword's, one-handed or (from the animation file of 2026-12-16 on, which sends a
+        // greatsword down the same branches) two-handed: with any other weapon the command is the game's own attack.
+        if (strncmp(g_weapon, "Weapon_Sword_", 13) && strncmp(g_weapon, "Weapon_Lsword_", 14)) skill = TP_NONE;
         if (skill < 0) {
             // The Master Sword in its sheath as the command begins: the Mortal Draw. The sheath is fixed to Link, so
             // the sword's own y axis then lies the same way in his frame every time: (-0.98, 0.16 to 0.21, 0.06) in
