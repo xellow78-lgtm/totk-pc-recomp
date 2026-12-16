@@ -111,6 +111,7 @@ typedef struct {
     int life, maxlife, place_logged;
     uint8_t cls, tier, verb, named, reclassed, other, fixed;   // fixed: deflects to break set by the species   // other: named, but not Enemy_* (an ore, a crate, a horse)   // named: the class came from the name (else from the life, until the name reads)
     uint64_t last_ms, deflect_ms, seen_ms, broken_ms;
+    uint64_t tp_start;   // the skill (its g_tp_start) whose multiple this enemy has had
 } Enemy;
 
 static int g_on, g_trace, g_boss_half;
@@ -485,6 +486,8 @@ int sekiro_bars(SekiroBar *out, int max) {
 #define KB_MEDIUM 60
 #define KB_LARGE 90
 static int g_kb, g_kb_trace, g_durbar;
+static char g_weapon[32];   // the weapon Link carries, "" none (kb_look), for the skills (tp_command)
+static uint64_t g_weapon_actor;   // and its actor, 0 none
 static int g_play;   // this look is in play: no screen of the game has the focus (sekiro_tick)
 // An actor's equipment handler is its part +0x230 (the game reads it so at main+0x476570: [[actor+0x228]+0x230], and
 // calls the handler's own methods on it, such as main+0x1b7004c). Every actor that carries equipment has one, an enemy
@@ -661,6 +664,8 @@ static void kb_look(uint64_t now) {
     int held = hand_weapon(&a, nm, sizeof nm, &life, &maxl, &extra);
     static char last[32];
     int total = life + extra;
+    snprintf(g_weapon, sizeof g_weapon, "%s", held ? nm : "");
+    g_weapon_actor = held ? a : 0;
     if (g_durbar && g_play) {
         bar_set(&g_bar_weapon, held, a, total, maxl, now);
         uint64_t sa = 0;
@@ -826,74 +831,69 @@ static void link_command(char out[48]) {
     out[47] = 0;
 }
 
-// Where the clip a command plays is kept (a diagnostic, tp_trace): the mod's skills run on the game's own commands
-// (the Back Slice, the Helm Splitter and the Ending Blow all show as CutAfterJump), so a command's name does not say
-// which skill plays; the mod's clips do (TP_BackSlice_L, TP_HelmSplitter, ...). At a change to an attack's command,
-// the command's object and what it points to, TP_DEPTH pointers down, are searched for a string that begins with "TP_",
-// and each find is logged with the offsets that led to it. The first TP_SCANS changes only: a search can take some
-// milliseconds on the game's thread.
-#define TP_SCANS 60
-#define TP_DEPTH 4
-// A page's answer is kept for the length of one search (the game does not free the animation's memory meanwhile, and
-// a wrong answer would fault): a search then asks the OS once a page, not once an address.
-static struct { uint64_t page; int ok; } tp_pages[256];
-static int tp_ok(uint64_t a, uint32_t n) {
-    for (uint64_t pg = a >> 12; pg <= (a + n - 1) >> 12; pg++) {
-        unsigned h = (unsigned)(pg * 0x9e3779b1u) >> 24;
-        if (tp_pages[h].page != pg) tp_pages[h].page = pg, tp_pages[h].ok = mem_guest_readable(pg << 12, 0x1000);
-        if (!tp_pages[h].ok) return 0;
-    }
-    return 1;
-}
-static int tp_str(uint64_t a, char out[40]) {
-    if (a < 0x10000 || a >> 40 || !tp_ok(a, 40)) return 0;
-    const char *s = (const char *)(uintptr_t)a;
-    if (s[0] != 'T' || s[1] != 'P' || s[2] != '_') return 0;
-    int n = 0;
-    while (n < 39 && s[n] > 0x20 && s[n] < 0x7f) out[n] = s[n], n++;
-    out[n] = 0;
-    return n >= 5;
-}
-static int tp_found;
-static void tp_walk(uint64_t obj, int depth, uint32_t path[TP_DEPTH], int scan, const char *cmd) {
-    static const uint32_t W[TP_DEPTH] = {0x140, 0x100, 0x100, 0x80};
-    if (!tp_ok(obj, W[depth])) return;
-    for (uint32_t o = 0; o < W[depth] && tp_found < 8; o += 8) {
-        uint64_t p = *(volatile uint64_t *)(uintptr_t)(obj + o);
-        char s[40];
-        path[depth] = o;
-        if (tp_str(p, s)) {
-            tp_found++;
-            char where[64] = "";
-            for (int i = 0, n = 0; i <= depth; i++) n += snprintf(where + n, sizeof where - (size_t)n, "+%#x ", path[i]);
-            rt_log("tp: scan %d (%s): %s at command %s(each + is one pointer further)", scan, cmd, s, where);
-        } else if (depth + 1 < TP_DEPTH && p >= 0x10000 && !(p >> 40) && !(p & 7) && p != obj) {
-            tp_walk(p, depth + 1, path, scan, cmd);
+// ---- The Twilight Princess skills' damage (tp_skills, default 1), as the Breath of the Wild build has it (its
+// runtime/sekiro.c, the user's numbers of 2026-12-10): a skill's hit takes a multiple of a normal hit, Ending Blow
+// x2, Helm Splitter x2.1, Back Slice x1.5, once on each enemy it reaches. In this game the mod's skills hit for what
+// a plain swing does (play test 2026-12-16: 25 a hit for both with one sword), so the multiple is applied to the
+// game's own count of the hit, after the fact like the posture's scaling: more life is taken off, down to 1 (life
+// written from here does not fell an enemy; its next hit does).
+// Which skill plays: the mod runs all four on the game's command CutAfterJump, and its clip's name was not found from
+// the command's object (a search four pointers deep, play test 2026-12-16), so the commands before it say which (the same play test): a side hop (SideStep,
+// CutAfterJumpSt, SideStepLand) is the Back Slice, a jump (Jump, CutJumpSt) the Helm Splitter; a back flip is the
+// game's own attack; with neither, from the lock-on's stance it is the Ending Blow. With the Master Sword in hand
+// that last case is the Ending Blow or the Mortal Draw (the user fires the Mortal Draw while locked on too, the same
+// play test), which the commands do not tell apart: its damage is left as the mod has it, and where the sword is
+// then is logged (in the hand or in its sheath), to tell them apart by it later. The Mortal Draw's own rules need the
+// hit before the game applies it.
+enum { TP_NONE, TP_BACK_SLICE, TP_HELM_SPLITTER, TP_ENDING_BLOW, TP_MORTAL_DRAW };
+static const char *const TP_NAME[] = {"none", "Back Slice", "Helm Splitter", "Ending Blow",
+                                      "Ending Blow or Mortal Draw (the Master Sword)"};
+static const float TP_MULT[] = {1.0f, 1.5f, 2.1f, 2.0f, 1.0f};
+#define TP_BEFORE_MS 2000   // a side hop or a jump this long before the attack's command belongs to it
+#define TP_AFTER_MS 300     // a hit seen this long after the command ended is still the skill's (30 looks a second)
+#define TP_LONGEST_MS 3000
+static int g_tp_on;
+static struct { char cmd[24]; uint64_t ms; } tp_hist[8];   // the commands before this one, newest first
+static int g_tp_skill;                 // the skill of the CutAfterJump that plays or last played
+static uint64_t g_tp_start, g_tp_end;  // when its command began, and ended (0: it plays)
+static void tp_command(const char *cmd, uint64_t now) {
+    if (g_tp_skill && !g_tp_end) g_tp_end = now;
+    if (!strcmp(cmd, "CutAfterJump")) {
+        int skill = -1;
+        for (unsigned i = 0; i < sizeof tp_hist / sizeof *tp_hist && skill < 0; i++) {
+            const char *h = tp_hist[i].cmd;
+            if (!*h || now - tp_hist[i].ms > TP_BEFORE_MS) break;
+            if (!strncmp(h, "SideStep", 8) || !strcmp(h, "CutAfterJumpSt")) skill = TP_BACK_SLICE;
+            else if (!strcmp(h, "Jump") || !strcmp(h, "CutJumpSt")) skill = TP_HELM_SPLITTER;
+            else if (!strncmp(h, "BackFlip", 8)) skill = TP_NONE;
         }
+        if (skill < 0) {
+            skill = !strcmp(g_weapon, "Weapon_Sword_070") ? TP_MORTAL_DRAW
+                    : !strncmp(tp_hist[0].cmd, "LockOn", 6) ? TP_ENDING_BLOW : TP_NONE;
+            float lt[3], wt[3];
+            if (skill == TP_MORTAL_DRAW && g_weapon_actor && place(g_player, lt) && place(g_weapon_actor, wt))
+                rt_log("tp: the Master Sword is %.2f m from Link's feet level with the ground and %.2f m above them",
+                       sqrtf((wt[0] - lt[0]) * (wt[0] - lt[0]) + (wt[2] - lt[2]) * (wt[2] - lt[2])), wt[1] - lt[1]);
+        }
+        g_tp_skill = skill, g_tp_start = now, g_tp_end = 0;
+        rt_log("tp: %s (after %s, %s; %s in hand)", TP_NAME[skill], *tp_hist[0].cmd ? tp_hist[0].cmd : "nothing",
+               *tp_hist[1].cmd ? tp_hist[1].cmd : "nothing", *g_weapon ? g_weapon : "no weapon");
     }
+    memmove(tp_hist + 1, tp_hist, sizeof tp_hist - sizeof *tp_hist);
+    snprintf(tp_hist[0].cmd, sizeof tp_hist[0].cmd, "%s", cmd);
+    tp_hist[0].ms = now;
 }
-static void tp_scan(const char *cmd) {
-    static int scans;
-    static const uint32_t step[] = {0x228, 0x40, 0x18, 0x18};
-    uint64_t a = g_player, arr, e;
-    if (scans >= TP_SCANS || (strncmp(cmd, "Cut", 3) && strncmp(cmd, "Charge", 6) && strncmp(cmd, "WeaponEquip", 11))) return;
-    for (unsigned i = 0; i < sizeof step / sizeof *step; i++)
-        if (!a || !safe64(a + step[i], &a) || !a || (a & 7)) return;
-    if (!safe64(a + 0x20, &arr) || !safe64(arr, &e) || !e) return;
-    scans++;
-    memset(tp_pages, 0, sizeof tp_pages);
-    tp_found = 0;
-    uint32_t path[TP_DEPTH] = {0};
-    uint64_t t0 = plat_now_ns();
-    tp_walk(e, 0, path, scans, cmd);
-    if (!tp_found) rt_log("tp: scan %d (%s): no TP_ clip name within %d pointers of the command (%.1f ms)", scans, cmd,
-                          TP_DEPTH, (double)(plat_now_ns() - t0) / 1e6);
+// What a hit seen now is multiplied by: the skill's, while its command plays or has just ended.
+static float tp_mult(uint64_t now, const char **what) {
+    if (!g_tp_on || !g_tp_skill || now - g_tp_start > TP_LONGEST_MS || (g_tp_end && now - g_tp_end > TP_AFTER_MS)) return 1.0f;
+    *what = TP_NAME[g_tp_skill];
+    return TP_MULT[g_tp_skill];
 }
 
 // Every pad read: hits on the known enemies (a life drop) and the drain; an enemy whose actor no longer reads, or
 // whose life is 0, is forgotten.
 void sekiro_tick(void) {
-    if (!g_on && !g_kb && !g_durbar && !g_tp_trace) return;
+    if (!g_on && !g_kb && !g_durbar && !g_tp_trace && !g_tp_on) return;
     uint64_t now = plat_now_ms();
     static uint64_t last;
     if (now - last < 33) return;         // 30 looks a second: a parry flag lasts a few frames, every read asks the OS
@@ -907,14 +907,14 @@ void sekiro_tick(void) {
         else rt_log("sekiro: names read at +%#x (the player is \"%s\")", g_name_word, pn);
     }
     g_play = !menu_cursor_game_menu();
-    if (g_kb || g_durbar) kb_look(now);
-    if (g_tp_trace && g_player) {
+    if (g_kb || g_durbar || g_tp_on) kb_look(now);
+    if ((g_tp_trace || g_tp_on) && g_player) {
         char cmd[48];
         link_command(cmd);
         if (strcmp(cmd, g_link_cmd)) {
             memcpy(g_link_cmd, cmd, sizeof cmd);
-            rt_log("tp: Link's animation command: %s", *cmd ? cmd : "(none)");
-            tp_scan(cmd);
+            if (g_tp_trace) rt_log("tp: Link's animation command: %s", *cmd ? cmd : "(none)");
+            if (g_tp_on) tp_command(cmd, now);
         }
     }
     plat_mutex_lock(&lock);
@@ -939,7 +939,20 @@ void sekiro_tick(void) {
             rt_log("tp: hit on %s: the game took %d (life %d -> %d of %d) while Link plays %s", en_name, e->life - life,
                    e->life, life, maxl, *g_link_cmd ? g_link_cmd : "(none)");
         }
+        // A skill's hit: its multiple of the game's count, once for each enemy the skill reaches (tp_mult)
+        const char *skill = NULL;
+        float mult = life < e->life && life > 0 ? tp_mult(now, &skill) : 1.0f;
+        if (mult != 1.0f && e->tp_start == g_tp_start) mult = 1.0f;
+        if (mult != 1.0f) e->tp_start = g_tp_start;
         if (e->other || !g_on) {   // its damage and posture are the game's own (all of them with the posture off)
+            if (mult != 1.0f) {
+                int d = e->life - life, to = e->life - (int)(d * mult + 0.5);
+                if (to < 1) to = 1;
+                rt_log("tp: %s on %#llx: x%.1f, %d -> %d taken (life %d -> %d)", skill, (unsigned long long)e->actor, mult, d,
+                       e->life - to, e->life, to);
+                if (to != life) set_life(e->actor, to);
+                life = to;
+            }
             e->life = life, e->maxlife = maxl;
             continue;
         }
@@ -950,6 +963,11 @@ void sekiro_tick(void) {
             if (life < e->life && life > 0) {
                 int d = e->life - life, to;
                 int staggered = e->broken_ms && now - e->broken_ms < STAGGER_MS;
+                if (mult != 1.0f) {
+                    rt_log("tp: %s on %#llx: x%.1f of the game's %d, before the posture's share", skill,
+                           (unsigned long long)e->actor, mult, d);
+                    d = (int)(d * mult + 0.5);
+                }
                 to = staggered ? e->life - (int)(d * OPEN + 0.5) : e->life - (int)(d * GUARDED + 0.5);
                 if (to < 1) to = 1;
                 if (to > e->life) to = e->life;
@@ -989,7 +1007,10 @@ void sekiro_init(void) {
                                               : "off (MS_KEEP=0), break messages logged only");
     // The Kubikiribocho's mending needs the receive point (which enemies are being hit) and works with the posture off.
     g_kb = rt_knob("KUBIKIRI", "1") != 0, g_kb_trace = rt_knob("KUBIKIRI_TRACE", "0") != 0;
-    g_tp_trace = rt_knob("TP_TRACE", "1") != 0;
+    g_tp_trace = rt_knob("TP_TRACE", "0") != 0;
+    g_tp_on = rt_knob("TP_SKILLS", "1") != 0;
+    if (g_tp_on) rt_log("tp: the skills' damage on (Ending Blow x%.1f, Helm Splitter x%.1f, Back Slice x%.1f of the hit)",
+                        TP_MULT[TP_ENDING_BLOW], TP_MULT[TP_HELM_SPLITTER], TP_MULT[TP_BACK_SLICE]);
     g_durbar = rt_knob("DURABILITY_BAR", "1") != 0;   // needs only the equipment message point, set above
     int recv = g_on || g_kb ? rt_inline_host(0x616f3c, point_receive) : 0;
     if (g_kb && !recv) g_kb = 0, rt_log("kubikiri: the receive point is not built in; the blade does not mend");
