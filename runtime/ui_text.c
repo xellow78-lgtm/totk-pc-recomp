@@ -243,6 +243,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_SCENE_UPSCALER_NO_DLSS_DLL] = "DLSS: " DLSS_FILE " is missing",
     [UI_MENU_FSR_SHARPNESS] = "FSR sharpness",
     [UI_MENU_FSR_SHARPNESS_DESC] = "Sharpening of the 3D scene after AMD FSR 3.1 or FSR 4; 0 turns it off.",
+    [UI_LOOKS_LOCKED] = "Look locked to what you are wearing. Change into your real armor now. L or ZL here clears it.",
+    [UI_LOOKS_CLEARED] = "Look cleared. Each piece changes back the next time you change that slot.",
+    [UI_LOOKS_NEW_PIECE] = "New piece under a look: take it off and put it back on once to show the look.",
     [UI_MENU_MOTION_BLUR] = "Motion blur",
     [UI_MENU_MOTION_BLUR_DESC] = "Blurs what moves across the picture, the camera's motion and the characters' own, by "
                                  "this share of each frame's motion; 0 turns it off. The HUD stays sharp. Works only "

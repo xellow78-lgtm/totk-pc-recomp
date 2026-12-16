@@ -234,6 +234,7 @@ static const char *const known[] = {
     "LOCALE",
     "LOD_GUARD",
     "LOD_STEADY",
+    "LOOKS_TRACE",
     "LOOK_HEAD",
     "LOOK_LOWER",
     "LOOK_UPPER",

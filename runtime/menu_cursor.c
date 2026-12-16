@@ -413,6 +413,20 @@ void menu_cursor_poll(uint64_t *buttons) {
         main_lo = MOD_MAIN_BASE, main_hi = MOD_MAIN_BASE + MAIN_SIZE;
         if (RT_V143) rt_log("menu_cursor: on for 1.4.3 (TOTK_MENU_CURSOR=0 turns it off)");
     }
+    // The look's button (looks.c looks_pouch): ZL on a gamepad, and the L key, since a mouse button bound to ZL is a
+    // click in the menus. Whether the pouch screen has the focus is read only while the button is down: the read
+    // costs memory queries, and looks_pouch acts on a press alone.
+    {
+        uint64_t held = *buttons | (ikb_down(KEY_L) ? 1ull << B_ZL : 0);
+        int pouch = 0;
+        if (RT_V143 && (held >> B_ZL & 1)) {
+            Focus lf = focus_now();
+            char ln[48] = "";
+            if (lf.screen) layout_name(lf.screen, ln, sizeof ln);
+            pouch = !strcmp(ln, "Pouch_00");
+        }
+        looks_pouch(pouch, held);
+    }
     // The map zoom of the gameplay tweaks (gameplay_tweaks.c map_zoom_allowed) acts only on the map found here, so with
     // the menu cursor off and that zoom on, the map is still looked for, as the dialogue is for dialogue_click; the
     // pointer and the menus stay off (#1376).

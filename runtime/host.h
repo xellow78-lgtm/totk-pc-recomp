@@ -370,6 +370,8 @@ void *rt_patch_page(void);                                 // the page the patch
 // of the game's code, with every register in the Cpu
 typedef struct { const char *module; uint64_t off; } RtInlinePoint;
 int rt_inline_host(uint64_t main_off, void (*fn)(Cpu *c));   // 0: the game was built without that point (main + off)
+void looks_init(void);                                     // looks.c, at boot after the patch sets
+void looks_pouch(int pouch, uint64_t buttons);             // looks.c: a pad read, with the pouch screen in focus or not
 // Contested sites (recomp/patches.py `ordered`): a site two or more ordered sets patch runs the one that is on with the
 // lowest rank (a tie: the one later in the patch file); rt_patch_pick[] holds its place, 1 up, 0 for none.
 typedef struct {
