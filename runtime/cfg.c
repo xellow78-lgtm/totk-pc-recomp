@@ -447,7 +447,7 @@ static const char *const known[] = {
     "TP_BACK_SLICE",
     "TP_BS_BEHIND_CM",
     "TP_BS_SPEED",
-    "TP_BS_TURN", "MODEL_PART_GUARD",
+    "TP_BS_TURN", "MODEL_PART_GUARD", "MANNEQUIN_GUARD",
     "TP_RECORD",
     "TP_SKILLS",
     "TP_TRACE",

@@ -1507,6 +1507,9 @@ inline main 0xb163bc d65f03c0
 # ldr x8, [x0, #0x50] and before ldur x28, [x8, #-0x30]. The game tests x28 for null and not x8; a null x8 is pointed
 # at a zeroed block there, and the part is named in the log.
 inline main 0xbb15c f85d011c
+# A mannequin with no "ForSale" link (runtime/sekiro.c, point_forsale): in main+0x2b05778, before ldr w11, [x1, #0xf4].
+# x1 is the link's target and null for a mannequin a mod placed with no links; it is pointed at an empty list there.
+inline main 0x2b0577c b940f42b
 
 # (personal build, 0.5.3) These host functions sat at page+0xe00 to +0xe50 in the 0.5.1 build; 0.5.3 gave +0xe10 to
 # +0xe30 to its Exit to Desktop button (above), so they moved to page+0xc00 to +0xc50, and the animation walk's to +0xc60.

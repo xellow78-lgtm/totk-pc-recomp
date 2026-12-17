@@ -1508,6 +1508,22 @@ static void point_model_part(Cpu *c) {
     if (n <= 2) mp_names("object", parent, 1);
 }
 
+// A mannequin with no shop behind it (guard). main+0x2136620 asks main+0x2136510 for the target of the actor's link
+// named "ForSale" and hands it to main+0x2b05778 (x1), which reads [x1 + 0xf4] with no test for null. A mod places a
+// mannequin (Mannequin_HOK_Upper, in the well under Zelda's house) with no links at all, and the game closed there
+// reading 0xf4. At 0x2b0577c, before that read, a null x1 is pointed at a block whose word at +0xf4 is 0x7fffffff,
+// the value the function itself takes for "no entries": it returns 0 and the caller goes on as for an empty list.
+#define FS_POINT 0x2b0577c
+static uint32_t g_fs_none[0x100];
+static uint32_t g_fs_n;
+static void point_forsale(Cpu *c) {
+    if (c->x[1]) return;
+    c->x[1] = (uint64_t)(uintptr_t)g_fs_none;
+    uint32_t n = ++g_fs_n;
+    if (!(n & (n - 1))) rt_log("mannequin guard: %u lookups for an actor with no ForSale link passed over (lr main+0x%llx)", n,
+                               (unsigned long long)(c->x[30] - 0x7000000000ull));
+}
+
 void sekiro_init(void) {
     g_on = rt_knob("SEKIRO", "1") != 0, g_trace = rt_knob("SEKIRO_TRACE", "0") != 0;
     g_bar = g_on && rt_knob("SEKIRO_BAR", "1") != 0, g_scan = rt_knob("SEKIRO_POSSCAN", "0") != 0;
@@ -1527,6 +1543,9 @@ void sekiro_init(void) {
     g_bs_hosted = rt_inline_host(BS_SET_POINT, point_side_set);
     int sp = rt_inline_host(BS_SPEED_POINT, point_speed_set);
     rt_inline_host(BS_POINT, point_mover);
+    g_fs_none[0xf4 / 4] = 0x7fffffff;
+    if (rt_knob("MANNEQUIN_GUARD", "1") != 0 && !rt_inline_host(FS_POINT, point_forsale))
+        rt_log("mannequin guard: the point is not built in");
     g_mp_on = rt_knob("MODEL_PART_GUARD", "1") != 0;
     if (g_mp_on && !rt_inline_host(MP_POINT, point_model_part)) rt_log("model: part guard: the point is not built in");
     else rt_log("model: part guard %s", g_mp_on ? "on" : "off (MODEL_PART_GUARD=0)");
