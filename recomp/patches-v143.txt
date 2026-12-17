@@ -1499,6 +1499,10 @@ inline main 0x298dee0 d101c3ff
 # setter (x8 the controller's data, the rates at +0x1c4 and +0x1c8 of it), the last thing a script's
 # ExecutePhysicsCctSetForwardAndSideRate does: the port's rates are written there while Link rolls round an enemy.
 inline main 0x298f548 d65f03c0
+# The Back Slice's path (runtime/sekiro.c, point_speed_set): the return of the character controller's forward speed
+# setter (x8 the controller's data, the speed at +0x1c0 of it): the game's own value is read there, and the port's is
+# written while Link rolls round an enemy.
+inline main 0xb163bc d65f03c0
 
 # (personal build, 0.5.3) These host functions sat at page+0xe00 to +0xe50 in the 0.5.1 build; 0.5.3 gave +0xe10 to
 # +0xe30 to its Exit to Desktop button (above), so they moved to page+0xc00 to +0xc50, and the animation walk's to +0xc60.
