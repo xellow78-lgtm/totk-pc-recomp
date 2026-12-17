@@ -970,29 +970,31 @@ static float tp_mult(uint64_t now, const char **what) {
 // radius closing to the end distance over the first 40 % of the way, eased over the roll's frames 3 to 15 at 30 a
 // second). The mod's own roll goes straight at the enemy and stops about 1 m in front of it (play test 2026-12-17).
 //
-// How Link is moved: the game's own mover, so walls and ledges stop him as they stop any roll. The dodge attack moves
+// How Link is moved: by the game itself, so walls and ledges stop him as they stop any roll. The dodge attack moves
 // him by his character controller's forward speed along two rates, forward and side (the mod's dodge-attack script
-// sets them with ExecutePhysicsCctSetForwardAndSideRate, whose setters at main+0x298f4f8 and +0x298f528 clamp to
-// +-1 and store at +0x1c4 and +0x1c8 of the controller's data; the speed is at +0x1c0, the forward direction at
-// +0x1a8). The mover that turns them into a velocity is the virtual function at main+0x298ded4: speed x (forward rate
-// x F + side rate x (up x F)), with no clamp of its own. The inline point BS_POINT sits at its entry after the early
-// return (x2 its argument, the controller at +0x58 of it, the data at +0x20 of the object at +8 of the controller), so
-// what point_mover writes there is what this call uses, whatever the script wrote this frame.
+// sets them every frame with ExecutePhysicsCctSetForwardAndSideRate, whose setters at main+0x298f4f8 and +0x298f528
+// clamp to +-1 and store at +0x1c4 and +0x1c8 of the controller's data; the speed, metres a second, is at +0x1c0
+// (QueryPhysicsCctGetForwardSpeedMps hands that field on as it is, main+0x2b48dd4), the forward direction at +0x1a8).
+// The inline point BS_SET_POINT is the side setter's return (x8 the data), the last thing the script's node does: what
+// point_side_set writes there stands until the script writes again a frame later, whatever reads the rates in between.
+// It writes the rates alone, the wanted velocity over the speed the game has there, past the setters' clamp.
+//
+// A first version wrote at the entry of the mover at main+0x298ded4 (BS_POINT), which turns speed and rates into a
+// velocity with no clamp of its own. In play (2026-12-17) it never ran for Link's controller: his roll went by the
+// script's rates (0.23 m at 2 m from the enemy, where the mod's rate gives about 1 m), so the rates move him, through
+// some other reader. BS_POINT stays as a count of that mover's calls, for the log.
 //
 // What the script tells it: in the Back Slice's branch (the roll's marker frames, TPRollL or TPRollR) the script's
 // forward rate is the AS blackboard's DistanceXZtoLockOnTarget / 16 instead of the mod's 0.98 (the edit of
 // Player.scheduler.dodgeattack, nodes 74 and 66), and the side rate keeps its +-0.2 (+: Link's left). That pair is the
-// sign of a Back Slice (bs_sign): no other branch writes a side of 0.2 with a forward rate that is not 0.98. From it:
-// the enemy's place (Link faces it as the roll begins: the cosine was 1.00 in three recorded rolls), and the way
-// round. With tp_back_slice off the mod's rates are put back (0.98) and the roll is the mod's.
+// sign of a Back Slice (bs_sign): no other branch of his writes a side of 0.2 with a forward rate that is not 0.98.
+// From it: the enemy's place (Link faces it as the roll begins: the cosine was 1.00 in three recorded rolls), and the
+// way round. With tp_back_slice off the mod's rate is put back (0.98) and the roll is the mod's.
 //
-// The speed is in metres a second (QueryPhysicsCctGetForwardSpeedMps hands the field on as it is, main+0x2b48dd4;
-// the Mpf query multiplies it by 1/30), and during the roll point_mover writes it too, so the path does not depend on
-// how much the clip's own root moves.
-//
-// Not known before the first play test, and logged for it (the first BS_LOGS rolls, "tp: bs"): whether writing the
-// forward direction turns Link (tp_bs_turn, default 1: he should face the enemy all the way and end facing its back;
-// the mod's roll keeps the facing it began with), and whether the game writes the speed again every frame.
+// Not known before a play test, and logged for it (the first BS_LOGS rolls, "tp: bs"): whether the rates' reader
+// clamps them (then the roll falls short and the speed has to be written where it is read), whether the speed field is
+// written every frame, and what the vectors at +0x1a8 and +0x1b4 hold while he rolls. tp_bs_turn (default 0 in this
+// version) writes the forward direction towards the enemy; the mod's roll keeps the facing it began with.
 #define BS_POINT 0x298dee0
 #define BS_STEER_MS 600      // the roll and the turn out of it (frames 0 to 18)
 #define BS_END_MS 1500       // the clip's 45 frames
@@ -1006,15 +1008,13 @@ static float tp_mult(uint64_t now, const char **what) {
 #define BS_LOGS 12
 static int g_bs_on, g_bs_turn, g_bs_hosted;
 static float g_bs_behind = 1.8f;      // metres past the enemy's middle (tp_bs_behind_cm)
-static uint64_t g_bs_link;            // Link's controller data (cct_data), looked up every BS_LOOKUP calls of the point
-static int g_bs_adopted;              // ...or taken from the sign while Link's command was the dodge attack's
-static volatile unsigned g_bs_calls;  // the point's calls for Link's controller
+static uint64_t g_bs_link;            // Link's controller data, once a Back Slice's sign was seen on it
 static struct {
     int on, n, lines;
     uint64_t start, log_ms;
     float c[2], a0, sweep, r0, r1;    // the enemy, Link's angle about it at the start, the signed half turn, the radii
-    float wf, ws, wspeed;             // the rates and the speed last written
-    float smax, far;                  // the game's largest speed value in this roll; Link's largest gap to the path
+    uint64_t data;                    // the controller data the roll is on
+    float smax, slast, far;           // the game's speed value: largest, and last above nothing; the largest gap to the path
 } bs;
 static uint64_t cct_data(uint64_t actor) {
     uint64_t a = part(actor, 0x50);
@@ -1034,38 +1034,38 @@ static void bs_at(float u, float out[2]) {
     float a = bs.a0 + bs.sweep * u, r = bs.r0 + (bs.r1 - bs.r0) * (u < 0.4f ? u / 0.4f : 1.0f);
     out[0] = bs.c[0] + r * cosf(a), out[1] = bs.c[1] + r * sinf(a);
 }
-#define BS_LOOKUP 256
-static void point_mover(Cpu *c) {
-    static unsigned calls;
+#define BS_SET_POINT 0x298f548
+#define BS_RATE_MAX 60.0f
+static volatile unsigned g_bs_mover_all, g_bs_mover_link, g_bs_sets;
+static void point_mover(Cpu *c) {   // (a count alone: see above)
     uint64_t ctl = live64(c->x[2] + 0x58), impl = ctl ? live64(ctl + 8) : 0, data = impl ? live64(impl + 0x20) : 0;
-    if (!data || !g_player) return;
-    if (!g_bs_adopted && !(calls++ % BS_LOOKUP)) g_bs_link = cct_data(g_player);
-    if (data != g_bs_link) {
-        // Link's controller was not found by the way cct_data goes (the point never ran for it): the controller that
-        // carries the sign while his command is the dodge attack's, facing as he does, is his.
-        float lm[12];
-        if (g_bs_calls || strncmp(g_link_cmd, "CutAfterJump", 12) || !mem_guest_readable(data + 0x1a8, 0x24)) return;
-        const float *q = (const float *)(uintptr_t)(data + 0x1a8);
-        if (!bs_sign(q[7], q[8]) || !place_m(g_player, lm) || q[0] * lm[2] + q[2] * lm[10] < 0.95f) return;
-        rt_log("tp: bs: Link's controller data taken from the sign, %#llx (the looked-up one was %#llx)",
-               (unsigned long long)data, (unsigned long long)g_bs_link);
-        g_bs_link = data, g_bs_adopted = 1;
-    }
-    if (!mem_guest_readable(data + 0x1a8, 0x24)) return;
-    g_bs_calls++;
+    g_bs_mover_all++;
+    if (data && data == g_bs_link) g_bs_mover_link++;
+}
+static void point_side_set(Cpu *c) {
+    uint64_t data = c->x[8];
+    g_bs_sets++;
+    if (!data || (data & 3) || !mem_guest_readable(data + 0x1a8, 0x24)) return;
     volatile float *F = (volatile float *)(uintptr_t)(data + 0x1a8), *S = F + 6, *fw = F + 7, *sd = F + 8;
     float f0 = *fw, s0 = *sd, lm[12];
-    int fresh = bs_sign(f0, s0) && !(f0 == bs.wf && s0 == bs.ws);
+    if (bs.on ? data != bs.data : !bs_sign(f0, s0)) return;   // (every other actor's and state's sets end here)
     uint64_t now = plat_now_ms();
     if (!bs.on) {
-        if (!fresh) return;
+        if (!g_player || !place_m(g_player, lm)) return;
+        // Whose controller: Link's by the way the setter's own caller goes from an actor (cct_data); if that way
+        // gives nothing, the one that faces as he does while his command is the dodge attack's.
+        uint64_t mine = cct_data(g_player);
+        if (mine ? mine != data : strncmp(g_link_cmd, "CutAfterJump", 12) || F[0] * lm[2] + F[2] * lm[10] < 0.95f) return;
+        if (g_bs_link != data)
+            rt_log("tp: bs: Link's controller data %#llx (%s)", (unsigned long long)data,
+                   mine ? "from his actor" : "from the sign: his actor's way gave nothing");
+        g_bs_link = data;
         float d = f0 * 16.0f;
-        *fw = bs.wf = 0.98f, bs.ws = s0;   // (the mod's own rate, unless the path takes over below)
-        if (!g_bs_on || d < BS_NEAR || d > BS_FAR || !place_m(g_player, lm)) return;
+        *fw = 0.98f;   // (the mod's own rate, unless the path takes over below)
         float fx = lm[2], fz = lm[10], fl = sqrtf(fx * fx + fz * fz);
-        if (fl < 0.5f) return;
+        if (!g_bs_on || d < BS_NEAR || d > BS_FAR || fl < 0.5f) return;
         fx /= fl, fz /= fl;
-        bs.on = 1, bs.start = now, bs.smax = 0, bs.far = 0, bs.lines = 0, bs.log_ms = 0, bs.wspeed = -1;
+        bs.on = 1, bs.data = data, bs.start = now, bs.smax = 0, bs.far = 0, bs.lines = 0, bs.log_ms = 0, bs.slast = 0;
         bs.c[0] = lm[3] + fx * d, bs.c[1] = lm[11] + fz * d;
         bs.a0 = atan2f(lm[11] - bs.c[1], lm[3] - bs.c[0]);
         bs.sweep = s0 > 0 ? (float)M_PI : -(float)M_PI;   // (his left is the way the angle grows: up x F is the tangent)
@@ -1087,15 +1087,16 @@ static void point_mover(Cpu *c) {
                "path %.2f m; the game's largest speed value %.3f", bs.n, (unsigned long long)t, sqrtf(ex * ex + ez * ez),
                turn * 57.29578f, bs.far, bs.smax);
         bs.on = 0;
-        *fw = bs.wf = 1.0f, *sd = bs.ws = 0.0f;
+        *fw = 1.0f, *sd = 0.0f;
         return;
     }
     float P[2] = {lm[3], lm[11]}, sg = *S, Fx = F[0], Fz = F[2];
-    int own = sg == bs.wspeed;   // the game has not written the speed since this function did
-    if (!own && sg > bs.smax) bs.smax = sg;
+    if (sg > bs.smax) bs.smax = sg;
+    if (sg > 0.05f) bs.slast = sg;
     float tx = bs.c[0] - P[0], tz = bs.c[1] - P[1], tl = sqrtf(tx * tx + tz * tz);
     if (g_bs_turn && tl > 0.2f) F[0] = Fx = tx / tl, F[1] = 0, F[2] = Fz = tz / tl;   // (facing the enemy all the way)
-    float Fl = sqrtf(Fx * Fx + Fz * Fz), vx = 0, vz = 0, v = 0, A[2] = {P[0], P[1]}, wS = sg, wf = 0, ws = 0;
+    float Fl = sqrtf(Fx * Fx + Fz * Fz), vx = 0, vz = 0, v = 0, A[2] = {P[0], P[1]}, wf = 0, ws = 0;
+    if (Fl < 0.9f || Fl > 1.1f) Fx = lm[2], Fz = lm[10], Fl = sqrtf(Fx * Fx + Fz * Fz);   // (not a direction: his facing)
     if (t <= BS_STEER_MS && Fl > 0.5f) {
         float f = (float)t * 0.03f, B[2];
         bs_at(bs_ease(f), A), bs_at(bs_ease(f + 1), B);
@@ -1104,19 +1105,21 @@ static void point_mover(Cpu *c) {
         if (v > BS_VMAX) vx *= BS_VMAX / v, vz *= BS_VMAX / v, v = BS_VMAX;
         float gap = sqrtf((A[0] - P[0]) * (A[0] - P[0]) + (A[1] - P[1]) * (A[1] - P[1]));
         if (gap > bs.far) bs.far = gap;
-        if (v > 0.05f) {
-            Fx /= Fl, Fz /= Fl;
-            wS = v, wf = (vx * Fx + vz * Fz) / v, ws = (vx * Fz - vz * Fx) / v;   // (his left is (Fz, -Fx))
-            *S = bs.wspeed = wS;
+        if (v > 0.05f && bs.slast > 0.05f) {
+            // The rates for this velocity at the speed the game has there (its own, or its last one above nothing)
+            float k = 1.0f / (bs.slast * Fl);
+            wf = (vx * Fx + vz * Fz) / Fl * k, ws = (vx * Fz - vz * Fx) / Fl * k;   // (his left is (Fz, -Fx))
+            float m = sqrtf(wf * wf + ws * ws);
+            if (m > BS_RATE_MAX) wf *= BS_RATE_MAX / m, ws *= BS_RATE_MAX / m;
         }
     }   // (after the roll: no rate, he stays where the path ended while the slash plays)
-    *fw = bs.wf = wf, *sd = bs.ws = ws;
+    *fw = wf, *sd = ws;
     if (bs.n <= BS_LOGS && now - bs.log_ms >= 30 && bs.lines < 60) {
         bs.log_ms = now, bs.lines++;
-        rt_log("tp: bs %d t %llu at %.2f %.2f path %.2f %.2f enemy %.2f m%s; game speed %.3f%s rates %.3f %.3f fwd "
-               "%.2f %.2f; facing %.2f %.2f; want %.1f m/s -> speed %.3f rates %.2f %.2f", bs.n, (unsigned long long)t,
-               P[0], P[1], A[0], A[1], tl, fresh ? "" : " (no new rates from the script)", sg, own ? " (ours)" : "", f0,
-               s0, Fx, Fz, lm[2], lm[10], v, wS, wf, ws);
+        rt_log("tp: bs %d t %llu at %.2f %.2f path %.2f %.2f enemy %.2f m; game speed %.3f rates %.3f %.3f fwd %.2f "
+               "%.2f %.2f dir %.2f %.2f %.2f; facing %.2f %.2f; want %.1f m/s -> rates %.2f %.2f", bs.n,
+               (unsigned long long)t, P[0], P[1], A[0], A[1], tl, sg, f0, s0, F[0], F[1], F[2], F[3], F[4], F[5], lm[2],
+               lm[10], v, wf, ws);
     }
 }
 
@@ -1145,10 +1148,10 @@ void sekiro_tick(void) {
             memcpy(g_link_cmd, cmd, sizeof cmd);
             if (g_tp_trace) rt_log("tp: Link's animation command: %s", *cmd ? cmd : "(none)");
             if (g_tp_on) tp_command(cmd, now);
-            // (the Back Slice's path: whether point_mover sees Link's controller at all, for the play test's log)
+            // (the Back Slice's path: what the two points have seen so far, for the play test's log)
             if (g_bs_hosted && !strcmp(cmd, "CutAfterJump"))
-                rt_log("tp: bs: the mover point has run %u times for Link's controller (data %#llx)%s", g_bs_calls,
-                       (unsigned long long)g_bs_link, g_bs_adopted ? ", taken from the sign" : "");
+                rt_log("tp: bs: side rate sets seen %u; the mover's calls %u, for Link's controller %u (data %#llx)",
+                       g_bs_sets, g_bs_mover_all, g_bs_mover_link, (unsigned long long)g_bs_link);
         }
         tp_record(now);
     }
@@ -1240,11 +1243,12 @@ void sekiro_init(void) {
     // The Back Slice's path: the mover point is asked for whenever it is built in, because the edited dodge-attack
     // script hands its forward rate to point_mover in every case (with the path off, point_mover puts the mod's back).
     g_bs_on = rt_knob("TP_SKILLS", "1") != 0 && rt_knob("TP_BACK_SLICE", "1") != 0;
-    g_bs_turn = rt_knob("TP_BS_TURN", "1") != 0;
+    g_bs_turn = rt_knob("TP_BS_TURN", "0") != 0;
     g_bs_behind = (float)rt_knob("TP_BS_BEHIND_CM", "180") / 100.0f;
     if (g_bs_behind < 0.8f || g_bs_behind > 4.0f) g_bs_behind = 1.8f;
-    g_bs_hosted = rt_inline_host(BS_POINT, point_mover);
-    if (!g_bs_hosted) rt_log("tp: bs: the mover point is not built in; with the edited dodge-attack script the Back Slice's roll is slow");
+    g_bs_hosted = rt_inline_host(BS_SET_POINT, point_side_set);
+    rt_inline_host(BS_POINT, point_mover);
+    if (!g_bs_hosted) rt_log("tp: bs: the side rate point is not built in; with the edited dodge-attack script the Back Slice's roll is slow");
     else rt_log("tp: bs: the Back Slice goes round the enemy to %.2f m past it (%s; tp_bs_turn %d)", g_bs_behind,
                 g_bs_on ? "on" : "off (TP_BACK_SLICE=0 or TP_SKILLS=0): the mod's own roll", g_bs_turn);
     g_mskeep = rt_knob("MS_KEEP", "1") != 0;
