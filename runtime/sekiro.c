@@ -1451,6 +1451,63 @@ void sekiro_tick(void) {
     plat_mutex_unlock(&lock);
 }
 
+// A model part that is drawn without its drawing data (diagnostic and guard). main+0xbb120 takes a model's part
+// (x0, 0x80 bytes, built at main+0x1ee9ac with +0x50..+0x7f zero) and loads x8 = [x0 + 0x50], then x28 = [x8 - 0x30].
+// It tests x28 for null (cbz at 0xbb160 and 0xbb334) but not x8: with a mod's Light Dragon set near Link the game
+// read through a null x8 there and closed (access violation reading 0xffffffffffffffd0). At 0xbb15c, before that
+// load, a null x8 is pointed at 0x40 into a zeroed block, so the function takes its own path for a null x28, and the
+// first few such parts are written to the log with the text their model's object points at, to name the model.
+#define MP_POINT 0xbb15c
+#define MP_LOGS 6
+static uint8_t g_mp_zero[0x400];
+static uint32_t g_mp_n;
+static int g_mp_on, g_mp_lines;
+static int mp_text(uint64_t a, char *out, int cap) {   // printable text of 5 characters or more at a, or 0
+    uint8_t b[64];
+    if (!a || a < 0x10000 || !plat_mem_read(a, b, sizeof b)) return 0;
+    int n = 0;
+    while (n < (int)sizeof b && n < cap - 1 && b[n] >= 0x20 && b[n] < 0x7f) { out[n] = (char)b[n]; n++; }
+    out[n] = 0;
+    return n >= 5 ? n : 0;
+}
+static void mp_names(const char *what, uint64_t obj, int depth) {   // text within two pointers of obj
+    uint64_t w[64];
+    char t[64];
+    if (!obj || (obj & 7) || !plat_mem_read(obj, w, sizeof w)) return;
+    for (int i = 0; i < 64 && g_mp_lines < 80; i++) {
+        if (mp_text(w[i], t, sizeof t) || mp_text(w[i] + 2, t, sizeof t)) g_mp_lines++;
+        if (mp_text(w[i], t, sizeof t)) rt_log("model: part guard:   %s +0x%x -> \"%s\"", what, i * 8, t);
+        else if (mp_text(w[i] + 2, t, sizeof t)) rt_log("model: part guard:   %s +0x%x -> (+2) \"%s\"", what, i * 8, t);
+        else if (depth && w[i] > 0x10000 && !(w[i] & 7)) {
+            char sub[48];
+            snprintf(sub, sizeof sub, "%s+0x%x", what, i * 8);
+            mp_names(sub, w[i], depth - 1);
+        }
+    }
+}
+static void point_model_part(Cpu *c) {
+    if (c->x[8]) return;
+    uint64_t unit = c->x[0];
+    c->x[8] = (uint64_t)(uintptr_t)(g_mp_zero + 0x140);
+    uint32_t n = ++g_mp_n;
+    if (n > MP_LOGS) { if (!(n & (n - 1))) rt_log("model: part guard: %u parts without drawing data so far", n); return; }
+    uint64_t u[16] = {0}, parent = 0, list = 0, cnt = 0;
+    int index = -1;
+    if (plat_mem_read(unit, u, sizeof u)) parent = u[1];
+    if (parent && plat_mem_read(parent + 0x168, &list, 8) && list)
+        for (int i = 0; i < 256 && index < 0; i++) {
+            uint64_t e = 0;
+            if (!plat_mem_read(list + 8ull * i, &e, 8)) break;
+            if (e == unit) index = i;
+        }
+    if (parent) plat_mem_read(parent + 0x20, &cnt, 8);
+    rt_log("model: part guard: part %d (count word %016llx) of the model object %llx has no drawing data; part words "
+           "+0x10 %016llx +0x18 %016llx +0x40 %016llx +0x48 %016llx +0x60 %016llx", index, (unsigned long long)cnt,
+           (unsigned long long)parent, (unsigned long long)u[2], (unsigned long long)u[3], (unsigned long long)u[8],
+           (unsigned long long)u[9], (unsigned long long)u[12]);
+    if (n <= 2) mp_names("object", parent, 1);
+}
+
 void sekiro_init(void) {
     g_on = rt_knob("SEKIRO", "1") != 0, g_trace = rt_knob("SEKIRO_TRACE", "0") != 0;
     g_bar = g_on && rt_knob("SEKIRO_BAR", "1") != 0, g_scan = rt_knob("SEKIRO_POSSCAN", "0") != 0;
@@ -1470,6 +1527,9 @@ void sekiro_init(void) {
     g_bs_hosted = rt_inline_host(BS_SET_POINT, point_side_set);
     int sp = rt_inline_host(BS_SPEED_POINT, point_speed_set);
     rt_inline_host(BS_POINT, point_mover);
+    g_mp_on = rt_knob("MODEL_PART_GUARD", "1") != 0;
+    if (g_mp_on && !rt_inline_host(MP_POINT, point_model_part)) rt_log("model: part guard: the point is not built in");
+    else rt_log("model: part guard %s", g_mp_on ? "on" : "off (MODEL_PART_GUARD=0)");
     if (!g_bs_hosted) rt_log("tp: bs: the side rate point is not built in; with the edited dodge-attack script the Back Slice's roll is slow");
     else rt_log("tp: bs: the Back Slice goes round the enemy to %.2f m past it (%s; tp_bs_turn %d, tp_bs_speed %d, the "
                 "speed point %s)", g_bs_behind, g_bs_on ? "on" : "off (TP_BACK_SLICE=0 or TP_SKILLS=0): the mod's own roll",

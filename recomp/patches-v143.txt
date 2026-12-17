@@ -1503,6 +1503,10 @@ inline main 0x298f548 d65f03c0
 # setter (x8 the controller's data, the speed at +0x1c0 of it): the game's own value is read there, and the port's is
 # written while Link rolls round an enemy.
 inline main 0xb163bc d65f03c0
+# A model part drawn without its drawing data (runtime/sekiro.c, point_model_part): in main+0xbb120, after
+# ldr x8, [x0, #0x50] and before ldur x28, [x8, #-0x30]. The game tests x28 for null and not x8; a null x8 is pointed
+# at a zeroed block there, and the part is named in the log.
+inline main 0xbb15c f85d011c
 
 # (personal build, 0.5.3) These host functions sat at page+0xe00 to +0xe50 in the 0.5.1 build; 0.5.3 gave +0xe10 to
 # +0xe30 to its Exit to Desktop button (above), so they moved to page+0xc00 to +0xc50, and the animation walk's to +0xc60.
