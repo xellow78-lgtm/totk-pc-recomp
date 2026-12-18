@@ -1350,7 +1350,7 @@ static void point_side_set(Cpu *c) {
 // 0x24800a560 of states 0..0x21, or 0x83, 0xff), bit 31 of +0xae8 clear and main+0x1d02980 of the actor. The throw
 // nodes have no such request, so it is made here at the entry of their update functions (ExecutePlayerThrowWeapon
 // main+0x2414cac, ExecutePlayerThrowMaterial main+0x2413db8) under the bow's test without its height check, and ended
-// when the test fails or the nodes stop running.
+// when the test fails or no throw has run for a while.
 #define TS_WEAPON 0x2414cac
 #define TS_MATERIAL 0x2413db8
 #define TS_WEAPON_END 0x24151ac     // the leave functions of the two nodes
@@ -1383,26 +1383,26 @@ static void point_throw(Cpu *c) {
         g_ts_obj = obj, g_ts_seen_ms = plat_now_ms();
         if (may && now != 2 && !g_ts_ours) {
             ts_request(obj, 2, -1.0f), g_ts_ours = 1;
-            if (g_ts_logs++ < 8) rt_log("throw: slow motion asked for (move state %#x)", state);
+            if (g_ts_logs++ < 60) rt_log("throw: slow motion asked for (move state %#x)", state);
         } else if (!may && g_ts_ours) {
             if (now == 2) ts_request(obj, 0x11, 0.0f);
             g_ts_ours = 0;
-            if (g_ts_logs++ < 24) rt_log("throw: slow motion ended (busy %d, move state %#x, test %d)", busy, state, held);
+            if (g_ts_logs++ < 60) rt_log("throw: slow motion ended (busy %d, move state %#x, test %d)", busy, state, held);
         }
     }
     memcpy(c->x, save, sizeof save);
 }
-static void point_throw_end(Cpu *c) {   // the node is left: the throw is over
-    if (!g_ts_ours) return;
-    if (ok(g_ts_obj + 0x1318, 16) && LD32(g_ts_obj + 0x1324) == 2) ts_request(g_ts_obj, 0x11, 0.0f);
-    g_ts_ours = 0;
-    if (g_ts_logs++ < 24) rt_log("throw: slow motion ended (the throw is over)");
+static void point_throw_end(Cpu *c) {   // one throw is over: the slow motion stays on for the next one (ts_tick)
+    if (g_ts_ours) g_ts_seen_ms = plat_now_ms();
 }
-static void ts_tick(void) {   // neither node has run for a while and none was left: end the slow motion at least
-    if (!g_ts_ours || plat_now_ms() - g_ts_seen_ms < 500) return;
+// Each beam or thrown weapon is its own run of the node, so the slow motion is not ended when the node is left: it
+// lasts until the test fails during a throw (Link landed or may not), or no throw has run for TS_GAP_MS.
+#define TS_GAP_MS 600
+static void ts_tick(void) {
+    if (!g_ts_ours || plat_now_ms() - g_ts_seen_ms < TS_GAP_MS) return;
     if (ok(g_ts_obj + 0x1318, 16) && LD32(g_ts_obj + 0x1324) == 2) ts_request(g_ts_obj, 0x11, 0.0f);
     g_ts_ours = 0;
-    rt_log("throw: slow motion ended by the timeout (the node was not left)");
+    if (g_ts_logs++ < 60) rt_log("throw: slow motion ended (no throw for %d ms)", TS_GAP_MS);
 }
 
 // Every pad read: hits on the known enemies (a life drop) and the drain; an enemy whose actor no longer reads, or
