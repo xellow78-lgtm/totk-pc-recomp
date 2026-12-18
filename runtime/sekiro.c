@@ -1350,16 +1350,15 @@ static void point_side_set(Cpu *c) {
 // 0x24800a560 of states 0..0x21, or 0x83, 0xff), bit 31 of +0xae8 clear and main+0x1d02980 of the actor. The throw
 // nodes have no such request, so it is made here at the entry of their update functions (ExecutePlayerThrowWeapon
 // main+0x2414cac, ExecutePlayerThrowMaterial main+0x2413db8) under the bow's test without its height check, and ended
-// when the test fails or the nodes stop running. The bow's stamina drain is started and stopped with it (below).
+// when the test fails or the nodes stop running.
 #define TS_WEAPON 0x2414cac
 #define TS_MATERIAL 0x2413db8
 #define TS_WEAPON_END 0x24151ac     // the leave functions of the two nodes
 #define TS_MATERIAL_END 0x2414290
-// Stamina, as the bow's node does it: main+0x1d0a500(actor, 4, 1) starts the bullet-time drain when the slow motion is
-// asked for (main+0x23bce54) and main+0x1d0a1b0(actor, 4) stops it when the node is left (main+0x23bc104).
-#define TS_DRAIN_ON 0x1d0a500
-#define TS_DRAIN_OFF 0x1d0a1b0
-static int g_ts_on, g_ts_ours, g_ts_drain;
+// main+0x1d0a500(actor, 4, 1) and main+0x1d0a1b0(actor, 4), which the bow's node calls beside its request, are not
+// stamina: called from here they put an arrow in Link's hand for the throw. The bow's stamina cost is per shot (the
+// game's parameter ShootStamina) and is not copied yet.
+static int g_ts_on, g_ts_ours;
 static uint32_t g_ts_logs;
 static uint64_t g_ts_obj, g_ts_seen_ms;
 static void ts_request(uint64_t obj, uint32_t kind, float rate) {
@@ -1384,11 +1383,9 @@ static void point_throw(Cpu *c) {
         g_ts_obj = obj, g_ts_seen_ms = plat_now_ms();
         if (may && now != 2 && !g_ts_ours) {
             ts_request(obj, 2, -1.0f), g_ts_ours = 1;
-            if (g_ts_drain) rt_call(c, base + TS_DRAIN_ON, 3, actor, (uint64_t)4, (uint64_t)1);
             if (g_ts_logs++ < 8) rt_log("throw: slow motion asked for (move state %#x)", state);
         } else if (!may && g_ts_ours) {
             if (now == 2) ts_request(obj, 0x11, 0.0f);
-            if (g_ts_drain) rt_call(c, base + TS_DRAIN_OFF, 2, actor, (uint64_t)4);
             g_ts_ours = 0;
             if (g_ts_logs++ < 24) rt_log("throw: slow motion ended (busy %d, move state %#x, test %d)", busy, state, held);
         }
@@ -1396,21 +1393,16 @@ static void point_throw(Cpu *c) {
     memcpy(c->x, save, sizeof save);
 }
 static void point_throw_end(Cpu *c) {   // the node is left: the throw is over
-    uint64_t node = c->x[0], base = ldr_module(0)->base, save[19];
-    if (!g_ts_ours || !ok(node, 16)) return;
-    memcpy(save, c->x, sizeof save);
-    uint64_t actor = rt_call(c, base + 0x6bc918, 1, node);
+    if (!g_ts_ours) return;
     if (ok(g_ts_obj + 0x1318, 16) && LD32(g_ts_obj + 0x1324) == 2) ts_request(g_ts_obj, 0x11, 0.0f);
-    if (g_ts_drain && actor) rt_call(c, base + TS_DRAIN_OFF, 2, actor, (uint64_t)4);
     g_ts_ours = 0;
-    memcpy(c->x, save, sizeof save);
     if (g_ts_logs++ < 24) rt_log("throw: slow motion ended (the throw is over)");
 }
 static void ts_tick(void) {   // neither node has run for a while and none was left: end the slow motion at least
     if (!g_ts_ours || plat_now_ms() - g_ts_seen_ms < 500) return;
     if (ok(g_ts_obj + 0x1318, 16) && LD32(g_ts_obj + 0x1324) == 2) ts_request(g_ts_obj, 0x11, 0.0f);
     g_ts_ours = 0;
-    rt_log("throw: slow motion ended by the timeout (the node was not left); the stamina drain may still be on");
+    rt_log("throw: slow motion ended by the timeout (the node was not left)");
 }
 
 // Every pad read: hits on the known enemies (a life drop) and the drain; an enemy whose actor no longer reads, or
@@ -1619,12 +1611,10 @@ void sekiro_init(void) {
     if (rt_knob("MANNEQUIN_GUARD", "1") != 0 && !rt_inline_host(FS_POINT, point_forsale))
         rt_log("mannequin guard: the point is not built in");
     g_ts_on = rt_knob("THROW_SLOW", "1") != 0;
-    g_ts_drain = rt_knob("THROW_SLOW_STAMINA", "1") != 0;
     if (g_ts_on) {
         int a = rt_inline_host(TS_WEAPON, point_throw), b = rt_inline_host(TS_MATERIAL, point_throw);
         int e = rt_inline_host(TS_WEAPON_END, point_throw_end), f = rt_inline_host(TS_MATERIAL_END, point_throw_end);
-        rt_log("throw: slow motion while aiming a throw in the air: on (points %s, stamina drain %d)",
-               a && b && e && f ? "built in" : "not built in", g_ts_drain);
+        rt_log("throw: slow motion while aiming a throw in the air: on (points %s)", a && b && e && f ? "built in" : "not built in");
     }
     g_mp_on = rt_knob("MODEL_PART_GUARD", "1") != 0;
     if (g_mp_on && !rt_inline_host(MP_POINT, point_model_part)) rt_log("model: part guard: the point is not built in");

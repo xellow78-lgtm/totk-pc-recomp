@@ -1515,8 +1515,7 @@ inline main 0x2b0577c b940f42b
 # bow's slow motion under the bow's own test.
 inline main 0x2414cac a9be7bfd
 inline main 0x2413db8 39406008
-# The same (point_throw_end): the entries of the two nodes' leave functions, where the slow motion and its stamina
-# drain are ended.
+# The same (point_throw_end): the entries of the two nodes' leave functions, where the slow motion is ended.
 inline main 0x24151ac a9bd7bfd
 inline main 0x2414290 d10183ff
 
